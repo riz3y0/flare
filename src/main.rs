@@ -1,0 +1,719 @@
+//! flare: freeze the screen, select, annotate, copy/save. Wayland (wlr-screencopy +
+//! layer-shell), software rendered into shm so it is on screen within a few frames.
+
+mod editor;
+mod gfx;
+
+use editor::{Drag, Shape, Theme, Tool, R};
+use gfx::Text;
+use smithay_client_toolkit::reexports::client::Proxy;
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState},
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
+    delegate_registry, delegate_seat, delegate_shm,
+    output::{OutputHandler, OutputState},
+    reexports::{
+        calloop::{EventLoop, LoopHandle},
+        calloop_wayland_source::WaylandSource,
+        client::{
+            globals::registry_queue_init,
+            protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+            Connection, Dispatch, QueueHandle, WEnum,
+        },
+        protocols_wlr::screencopy::v1::client::{
+            zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
+            zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+        },
+    },
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+        pointer::{CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer},
+        Capability, SeatHandler, SeatState,
+    },
+    shell::{
+        wlr_layer::{
+            Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+            LayerSurfaceConfigure,
+        },
+        WaylandSurface,
+    },
+    shm::{slot::{Buffer, SlotPool}, Shm, ShmHandler},
+};
+use std::{
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+    sync::mpsc::{channel, Receiver},
+    time::Instant,
+};
+use tiny_skia::{Pixmap, PixmapMut};
+
+#[derive(Default)]
+struct Capture {
+    fmt: Option<(wl_shm::Format, u32, u32, u32)>,
+    buffer: Option<Buffer>,
+    y_invert: bool,
+    done: bool,
+    failed: bool,
+}
+
+pub struct App {
+    // wayland
+    conn: Connection,
+    qh: QueueHandle<App>,
+    loop_handle: LoopHandle<'static, App>,
+    registry_state: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+    compositor: CompositorState,
+    shm: Shm,
+    pool: Option<SlotPool>,
+    bufs: Vec<Buffer>,
+    layer: Option<LayerSurface>,
+    pointer: Option<ThemedPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    cursor: CursorIcon,
+    cap: Capture,
+    configured: bool,
+    frame_pending: bool,
+    animating: bool,
+    dirty: bool,
+    exit: bool,
+    // image (buffer pixels, BGRA)
+    w: u32,
+    h: u32,
+    k: f32,
+    shot: Pixmap,
+    art: Pixmap,
+    dim: Pixmap,
+    dim_level: f32,
+    dim_dirty: bool,
+    // editor
+    theme: Theme,
+    text: Option<Text>,
+    font_rx: Option<Receiver<Option<Text>>>,
+    windows: Vec<R>,
+    win_rx: Option<Receiver<(Vec<R>, Vec<Tile>)>>,
+    mouse: (f32, f32),
+    mods: Modifiers,
+    sel: Option<R>,
+    selv: R,
+    sel_anim: bool,
+    hover: Option<R>,
+    hv: R,
+    hv_a: f32,
+    drag: Drag,
+    tool: Tool,
+    color: usize,
+    palette: Vec<gfx::Rgba>,
+    thick: f32,
+    fill: bool,
+    shapes: Vec<Shape>,
+    redo: Vec<Shape>,
+    cur: Option<Shape>,
+    editing: Option<((f32, f32), String)>,
+    picker: Option<(f32, f32)>,
+    picker_at: (f32, f32),
+    picker_t: f32,
+    picker_hot: Option<usize>,
+    t_open: f32,
+    bar_t: f32,
+    bar_pos: (f32, f32),
+    pill_x: f32,
+    item_hover: Vec<f32>,
+    hot_item: Option<usize>,
+    toast: Option<(String, Instant)>,
+    hud: Option<Instant>,
+    scroll_acc: f64,
+    last_click: Option<Instant>,
+    last_tick: Instant,
+    started: Instant,
+    draws: u32,
+}
+
+/// One request to niri's IPC socket; returns the `Ok.<name>` payload.
+fn niri(req: &str) -> Option<serde_json::Value> {
+    let mut s = UnixStream::connect(std::env::var("NIRI_SOCKET").ok()?).ok()?;
+    s.write_all(format!("\"{req}\"\n").as_bytes()).ok()?;
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&line).ok()?;
+    v.get("Ok")?.get(req).cloned()
+}
+
+/// A tiled window as niri reports it: column/tile index and sizes, but no position.
+pub struct Tile {
+    col: u64,
+    idx: u64,
+    tw: f32,
+    th: f32,
+    off: (f32, f32),
+    size: (f32, f32),
+}
+
+/// Windows on `output`'s active workspace, in logical output coordinates: floating
+/// windows with their positions (first, so they win hit-tests), tiled ones without.
+fn niri_windows(output: &str) -> (Vec<R>, Vec<Tile>) {
+    let active: Vec<u64> = niri("Workspaces")
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|w| w["is_active"].as_bool() == Some(true) && w["output"].as_str() == Some(output))
+        .filter_map(|w| w["id"].as_u64())
+        .collect();
+    let (mut placed, mut tiles) = (vec![], vec![]);
+    let f = |v: &serde_json::Value| v.as_f64().unwrap_or(0.0) as f32;
+    let pair = |v: &serde_json::Value| (f(&v[0]), f(&v[1]));
+    for w in niri("Windows").and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+        if !w["workspace_id"].as_u64().is_some_and(|id| active.contains(&id)) {
+            continue;
+        }
+        let l = &w["layout"];
+        let (off, size) = (pair(&l["window_offset_in_tile"]), pair(&l["window_size"]));
+        if let Some(tp) = l["tile_pos_in_workspace_view"].as_array() {
+            let (x, y) = (f(&tp[0]) + off.0, f(&tp[1]) + off.1);
+            placed.push(R { x, y, w: size.0, h: size.1 });
+        } else if let Some(pos) = l["pos_in_scrolling_layout"].as_array() {
+            let (tw, th) = pair(&l["tile_size"]);
+            let (col, idx) = (pos[0].as_u64().unwrap_or(0), pos[1].as_u64().unwrap_or(0));
+            tiles.push(Tile { col, idx, tw, th, off, size });
+        }
+    }
+    (placed, tiles)
+}
+
+/// niri does not expose the scroll offset of tiled columns, so lay the columns out
+/// for each plausible gap/offset and keep the layout whose predicted window edges
+/// line up best with real edges in the frozen frame. Returns buffer-space rects.
+const EDGE_NOISE: f32 = 12.0;
+
+fn place_tiles(tiles: &[Tile], img: &Pixmap, k: f32) -> Vec<R> {
+    if tiles.is_empty() {
+        return vec![];
+    }
+    let (iw, ih) = (img.width() as i32, img.height() as i32);
+    let (sw, sh) = (iw as f32 / k, ih as f32 / k);
+    let d = img.data();
+    let lum = |x: i32, y: i32| {
+        let i = ((y * iw + x) * 4) as usize;
+        (d[i] as i32 + 2 * d[i + 1] as i32 + d[i + 2] as i32) / 4
+    };
+    // edge strength along a vertical line at logical x over logical [y0, y1)
+    let vedge = |x: f32, y0: f32, y1: f32| -> Option<f32> {
+        let px = (x * k).round() as i32;
+        if px < 1 || px >= iw {
+            return None;
+        }
+        let (a, b) = (((y0 * k) as i32).max(0), ((y1 * k) as i32).min(ih));
+        let (mut sum, mut n) = (0, 0);
+        for y in (a..b).step_by(3) {
+            sum += (lum(px, y) - lum(px - 1, y)).abs();
+            n += 1;
+        }
+        (n > 0).then(|| sum as f32 / n as f32)
+    };
+    let mut cols: Vec<u64> = tiles.iter().map(|t| t.col).collect();
+    cols.sort();
+    cols.dedup();
+    let width = |c: u64| tiles.iter().filter(|t| t.col == c).map(|t| t.tw).fold(0.0, f32::max);
+    // y of each tile: column stacked bottom-up from the bottom gap
+    let tile_y = |t: &Tile, g: f32| {
+        let mut col: Vec<&Tile> = tiles.iter().filter(|o| o.col == t.col).collect();
+        col.sort_by_key(|o| o.idx);
+        let total: f32 = col.iter().map(|o| o.th).sum::<f32>() + g * (col.len() as f32 - 1.0);
+        let mut y = sh - g - total;
+        for o in col {
+            if o.idx == t.idx {
+                break;
+            }
+            y += o.th + g;
+        }
+        y
+    };
+    let mut best: Option<(f32, f32, f32)> = None; // score, gap, offset
+    for g in [0.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 20.0, 24.0, 32.0] {
+        let mut xs = vec![];
+        let mut x = 0.0;
+        for &c in &cols {
+            xs.push(x);
+            x += width(c) + g;
+        }
+        let mut cands = vec![];
+        for (i, &c) in cols.iter().enumerate() {
+            cands.push(g - xs[i]);
+            cands.push(sw - g - xs[i] - width(c));
+            cands.push((sw - width(c)) / 2.0 - xs[i]);
+        }
+        for off in cands {
+            let (mut sum, mut n) = (0.0f32, 0);
+            for t in tiles {
+                let i = cols.iter().position(|&c| c == t.col).unwrap();
+                let x0 = xs[i] + off;
+                let y0 = tile_y(t, g);
+                // each on-screen edge must beat text/noise contrast to count in favour
+                // window content edges (inside the border) are the sharp ones; allow ±1px
+                let (wx, wy) = (x0 + t.off.0, y0 + t.off.1);
+                let near = |x: f32| {
+                    [-1.0, 0.0, 1.0].iter().filter_map(|d| vedge(x + d, wy, wy + t.size.1)).reduce(f32::max)
+                };
+                for e in [near(wx), near(wx + t.size.0)].into_iter().flatten() {
+                    sum += e - EDGE_NOISE;
+                    n += 1;
+                }
+            }
+            if n > 0 && best.is_none_or(|b| sum > b.0) {
+                best = Some((sum, g, off));
+            }
+        }
+    }
+    let Some((score, g, off)) = best else { return vec![] };
+    if std::env::var_os("FLARE_DEBUG").is_some() {
+        eprintln!("flare: tiled layout gap {g} offset {off} score {score:.0}");
+    }
+    let mut x = 0.0;
+    let mut xs = vec![];
+    for &c in &cols {
+        xs.push(x);
+        x += width(c) + g;
+    }
+    tiles
+        .iter()
+        .map(|t| {
+            let i = cols.iter().position(|&c| c == t.col).unwrap();
+            let (x, y) = (xs[i] + off + t.off.0, tile_y(t, g) + t.off.1);
+            R { x: x * k, y: y * k, w: t.size.0 * k, h: t.size.1 * k }
+        })
+        .collect()
+}
+
+fn main() {
+    let started = Instant::now();
+    let full = std::env::args().any(|a| a == "full");
+    let font_rx = (!full).then(|| {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || tx.send(Text::load()));
+        rx
+    });
+
+    let conn = Connection::connect_to_env().expect("flare: no Wayland display");
+    let (globals, mut queue) = registry_queue_init::<App>(&conn).expect("registry");
+    let qh = queue.handle();
+    let mut event_loop: EventLoop<'static, App> = EventLoop::try_new().expect("event loop");
+
+    let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor");
+    let layer_shell = LayerShell::bind(&globals, &qh).expect("flare: compositor lacks wlr-layer-shell");
+    let shm = Shm::bind(&globals, &qh).expect("wl_shm");
+    let screencopy: ZwlrScreencopyManagerV1 =
+        globals.bind(&qh, 1..=3, ()).expect("flare: compositor lacks wlr-screencopy");
+    let pool = SlotPool::new(1920 * 1080 * 4, &shm).expect("shm pool");
+
+    let mut app = App {
+        conn: conn.clone(),
+        qh: qh.clone(),
+        loop_handle: event_loop.handle(),
+        registry_state: RegistryState::new(&globals),
+        seat_state: SeatState::new(&globals, &qh),
+        output_state: OutputState::new(&globals, &qh),
+        compositor,
+        shm,
+        pool: Some(pool),
+        bufs: vec![],
+        layer: None,
+        pointer: None,
+        keyboard: None,
+        cursor: CursorIcon::Crosshair,
+        cap: Capture::default(),
+        configured: false,
+        frame_pending: false,
+        animating: false,
+        dirty: false,
+        exit: false,
+        w: 0,
+        h: 0,
+        k: 1.0,
+        shot: Pixmap::new(1, 1).unwrap(),
+        art: Pixmap::new(1, 1).unwrap(),
+        dim: Pixmap::new(1, 1).unwrap(),
+        dim_level: -1.0,
+        dim_dirty: true,
+        theme: Theme::load(),
+        text: None,
+        font_rx,
+        windows: vec![],
+        win_rx: None,
+        mouse: (-1000.0, -1000.0),
+        mods: Modifiers::default(),
+        sel: None,
+        selv: R::default(),
+        sel_anim: false,
+        hover: None,
+        hv: R::default(),
+        hv_a: 0.0,
+        drag: Drag::None,
+        tool: Tool::Select,
+        color: 0,
+        palette: vec![],
+        thick: 4.0,
+        fill: false,
+        shapes: vec![],
+        redo: vec![],
+        cur: None,
+        editing: None,
+        picker: None,
+        picker_at: (0.0, 0.0),
+        picker_t: 0.0,
+        picker_hot: None,
+        t_open: 0.0,
+        bar_t: 0.0,
+        bar_pos: (0.0, 0.0),
+        pill_x: 0.0,
+        item_hover: vec![],
+        hot_item: None,
+        toast: None,
+        hud: None,
+        scroll_acc: 0.0,
+        last_click: None,
+        last_tick: Instant::now(),
+        started,
+        draws: 0,
+    };
+    app.palette = editor::palette(&app.theme);
+    queue.roundtrip(&mut app).expect("roundtrip");
+
+    // pick the output: the only one, else niri's focused one
+    let outputs: Vec<wl_output::WlOutput> = app.output_state.outputs().collect();
+    let name_of = |o: &wl_output::WlOutput| app.output_state.info(o).and_then(|i| i.name);
+    let output = if outputs.len() > 1 {
+        let focused = niri("FocusedOutput").and_then(|v| v["name"].as_str().map(String::from));
+        outputs.iter().find(|o| name_of(o) == focused).or(outputs.first()).cloned()
+    } else {
+        outputs.first().cloned()
+    }
+    .expect("flare: no outputs");
+    let info = app.output_state.info(&output).expect("output info");
+    let out_name = info.name.clone().unwrap_or_default();
+    if !full {
+        let (tx, rx) = channel();
+        let name = out_name.clone();
+        std::thread::spawn(move || tx.send(niri_windows(&name)));
+        app.win_rx = Some(rx);
+    }
+
+    // capture the frozen frame
+    screencopy.capture_output(0, &output, &qh, ());
+    while !app.cap.done && !app.cap.failed {
+        queue.blocking_dispatch(&mut app).expect("dispatch");
+    }
+    if app.cap.failed || !app.take_capture() {
+        eprintln!("flare: screencopy failed");
+        std::process::exit(1);
+    }
+    let logical_w = info.logical_size.map(|s| s.0).unwrap_or(app.w as i32).max(1);
+    app.k = app.w as f32 / logical_w as f32;
+
+    if full {
+        let r = R { x: 0.0, y: 0.0, w: app.w as f32, h: app.h as f32 };
+        editor::output(editor::encode(&app.art, r), true, true);
+        return;
+    }
+
+    let surface = app.compositor.create_surface(&qh);
+    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("flare"), Some(&output));
+    layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+    layer.set_exclusive_zone(-1);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    if app.k >= 2.0 && app.k.fract() == 0.0 {
+        layer.wl_surface().set_buffer_scale(app.k as i32);
+    }
+    layer.commit();
+    app.layer = Some(layer);
+
+    WaylandSource::new(conn, queue).insert(event_loop.handle()).expect("wayland source");
+    while !app.exit {
+        event_loop.dispatch(None, &mut app).expect("event loop");
+    }
+    if std::env::var_os("FLARE_DEBUG").is_some() {
+        eprintln!("flare: {} draws, dim {:.2}, t_open {:.2}", app.draws, app.dim_level, app.t_open);
+    }
+}
+
+impl App {
+    /// Copy the screencopy buffer into BGRA pixmaps.
+    fn take_capture(&mut self) -> bool {
+        let Some((fmt, w, h, stride)) = self.cap.fmt else { return false };
+        let Some(buf) = self.cap.buffer.take() else { return false };
+        let pool = self.pool.as_mut().unwrap();
+        let Some(src) = buf.canvas(pool) else { return false };
+        let swap = matches!(fmt, wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888);
+        let mut pm = Pixmap::new(w, h).unwrap();
+        let dst = pm.data_mut();
+        for y in 0..h as usize {
+            let sy = if self.cap.y_invert { h as usize - 1 - y } else { y };
+            let s = &src[sy * stride as usize..sy * stride as usize + w as usize * 4];
+            let d = &mut dst[y * w as usize * 4..(y + 1) * w as usize * 4];
+            d.copy_from_slice(s);
+            for px in d.chunks_exact_mut(4) {
+                if swap {
+                    px.swap(0, 2);
+                }
+                px[3] = 255;
+            }
+        }
+        drop(buf);
+        self.w = w;
+        self.h = h;
+        self.art = pm.clone();
+        self.dim = pm.clone();
+        self.shot = pm;
+        true
+    }
+
+    fn redraw(&mut self) {
+        if !self.configured || self.layer.is_none() {
+            return;
+        }
+        if self.frame_pending {
+            self.dirty = true;
+        } else {
+            self.draw();
+        }
+    }
+
+    fn draw(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last_tick).as_secs_f32().min(0.05);
+        self.last_tick = now;
+        let animating = self.tick(dt);
+        self.draws += 1;
+
+        // pool and buffers are moved out while painting borrows self
+        let mut pool = self.pool.take().unwrap();
+        let mut bufs = std::mem::take(&mut self.bufs);
+        let (w, h) = (self.w as i32, self.h as i32);
+        let idx = match bufs.iter().position(|b| b.canvas(&mut pool).is_some()) {
+            Some(i) => i,
+            None if bufs.len() >= 3 => {
+                // all buffers still held by the compositor: try again next frame
+                self.pool = Some(pool);
+                self.bufs = bufs;
+                self.dirty = true;
+                return;
+            }
+            None => {
+                let (b, _) = pool.create_buffer(w, h, w * 4, wl_shm::Format::Xrgb8888).expect("buffer");
+                bufs.push(b);
+                bufs.len() - 1
+            }
+        };
+        {
+            let canvas = bufs[idx].canvas(&mut pool).unwrap();
+            let mut pm = PixmapMut::from_bytes(canvas, w as u32, h as u32).unwrap();
+            self.paint(&mut pm);
+        }
+        self.pool = Some(pool);
+
+        let layer = self.layer.as_ref().unwrap();
+        let surf = layer.wl_surface();
+        surf.damage_buffer(0, 0, w, h);
+        // always throttle to the compositor's frame clock; frame() redraws if still needed
+        surf.frame(&self.qh, surf.clone());
+        self.frame_pending = true;
+        self.animating = animating;
+        bufs[idx].attach_to(surf).expect("attach");
+        layer.commit();
+        self.bufs = bufs;
+        self.dirty = false;
+    }
+
+    fn set_cursor(&mut self, icon: CursorIcon) {
+        if icon != self.cursor {
+            self.cursor = icon;
+            if let Some(p) = &self.pointer {
+                let _ = p.set_cursor(&self.conn, icon);
+            }
+        }
+    }
+
+    /// Unmap the overlay immediately (before encoding), so closing feels instant.
+    fn hide(&mut self) {
+        self.layer = None;
+        let _ = self.conn.flush();
+    }
+}
+
+// ── wayland plumbing ─────────────────────────────────────────────────────
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.frame_pending = false;
+        if self.dirty || self.animating {
+            self.draw();
+        }
+    }
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl LayerShellHandler for App {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
+        self.exit = true;
+    }
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface, _: LayerSurfaceConfigure, _: u32) {
+        if !self.configured {
+            self.configured = true;
+            self.last_tick = Instant::now();
+            self.draw();
+            if std::env::var_os("FLARE_DEBUG").is_some() {
+                eprintln!("flare: first frame committed {:?} after start", self.started.elapsed());
+            }
+        }
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = self
+                .seat_state
+                .get_keyboard_with_repeat(qh, &seat, None, self.loop_handle.clone(), Box::new(|app: &mut App, _, ev| app.key(ev)))
+                .ok();
+        }
+        if cap == Capability::Pointer && self.pointer.is_none() {
+            let surface = self.compositor.create_surface(qh);
+            self.pointer = self
+                .seat_state
+                .get_pointer_with_theme(qh, &seat, self.shm.wl_shm(), surface, ThemeSpec::default())
+                .ok();
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, _: Capability) {}
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl KeyboardHandler for App {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
+        self.key(ev);
+    }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
+        self.key(ev);
+    }
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
+        self.mods = m;
+        if self.cur.is_some() {
+            self.redraw(); // shift snapping changes the live shape
+        }
+    }
+}
+
+impl PointerHandler for App {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        for ev in events {
+            let p = (ev.position.0 as f32 * self.k, ev.position.1 as f32 * self.k);
+            match ev.kind {
+                PointerEventKind::Enter { .. } => {
+                    if let Some(ptr) = &self.pointer {
+                        let _ = ptr.set_cursor(&self.conn, self.cursor);
+                    }
+                    self.motion(p);
+                }
+                PointerEventKind::Leave { .. } => {}
+                PointerEventKind::Motion { .. } => self.motion(p),
+                PointerEventKind::Press { button, .. } => self.press(button, p),
+                PointerEventKind::Release { button, .. } => self.release(button, p),
+                PointerEventKind::Axis { vertical, .. } => self.scroll(vertical.absolute),
+            }
+        }
+    }
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl Dispatch<ZwlrScreencopyManagerV1, ()> for App {
+    fn event(_: &mut Self, _: &ZwlrScreencopyManagerV1, _: <ZwlrScreencopyManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<ZwlrScreencopyFrameV1, ()> for App {
+    fn event(app: &mut Self, frame: &ZwlrScreencopyFrameV1, ev: zwlr_screencopy_frame_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use zwlr_screencopy_frame_v1::Event;
+        match ev {
+            Event::Buffer { format: WEnum::Value(f), width, height, stride } => {
+                // prefer the first shm format offered
+                if app.cap.fmt.is_none() {
+                    app.cap.fmt = Some((f, width, height, stride));
+                }
+                if frame.version() < 3 {
+                    app.copy_frame(frame);
+                }
+            }
+            Event::BufferDone => app.copy_frame(frame),
+            Event::Flags { flags: WEnum::Value(f) } => {
+                app.cap.y_invert = f.contains(zwlr_screencopy_frame_v1::Flags::YInvert);
+            }
+            Event::Ready { .. } => {
+                app.cap.done = true;
+                frame.destroy();
+            }
+            Event::Failed => app.cap.failed = true,
+            _ => {}
+        }
+    }
+}
+
+impl App {
+    fn copy_frame(&mut self, frame: &ZwlrScreencopyFrameV1) {
+        let Some((fmt, w, h, stride)) = self.cap.fmt else {
+            self.cap.failed = true;
+            return;
+        };
+        if self.cap.buffer.is_some() {
+            return;
+        }
+        let pool = self.pool.as_mut().unwrap();
+        match pool.create_buffer(w as i32, h as i32, stride as i32, fmt) {
+            Ok((buf, _)) => {
+                frame.copy(buf.wl_buffer());
+                self.cap.buffer = Some(buf);
+            }
+            Err(_) => self.cap.failed = true,
+        }
+    }
+}
+
+delegate_compositor!(App);
+delegate_output!(App);
+delegate_shm!(App);
+delegate_seat!(App);
+delegate_keyboard!(App);
+delegate_pointer!(App);
+delegate_layer!(App);
+delegate_registry!(App);
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
