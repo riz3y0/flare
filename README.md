@@ -21,6 +21,7 @@ Saves to `~/Pictures/Screenshots`, copies with `wl-copy`. Colours follow Vesper'
 | F | filled rectangles/ellipses |
 | Shift while drawing | 45° lines, squares/circles |
 | arrows (Shift: 10px) | nudge selection |
+| Space | copy + save (whole output if nothing selected) |
 | Enter / double-click | copy + save |
 | Ctrl+C / Ctrl+S | copy / save |
 | Ctrl+Z / Ctrl+Shift+Z | undo / redo |

@@ -7,7 +7,7 @@ use smithay_client_toolkit::seat::{
     pointer::CursorIcon,
 };
 use std::{f32::consts::PI, io::Write, process::Command, process::Stdio, time::Instant};
-use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Rect, Transform};
+use tiny_skia::{PathBuilder, Pixmap, PixmapMut, Rect};
 
 type P = (f32, f32);
 const BTN_LEFT: u32 = 0x110;
@@ -286,7 +286,15 @@ pub fn output(png: Vec<u8>, copy: bool, save: bool) {
     if save {
         let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Pictures/Screenshots");
         let _ = std::fs::create_dir_all(&dir);
-        let p = dir.join(chrono::Local::now().format("Screenshot from %Y-%m-%d %H-%M-%S.png").to_string());
+        let stamp = chrono::Local::now().format("Screenshot from %Y-%m-%d %H-%M-%S").to_string();
+        // two shots in the same second must not overwrite each other
+        let mut p = dir.join(format!("{stamp}.png"));
+        for n in 2.. {
+            if !p.exists() {
+                break;
+            }
+            p = dir.join(format!("{stamp} ({n}).png"));
+        }
         match std::fs::write(&p, &png) {
             Ok(()) => path = Some(p),
             Err(e) => eprintln!("flare: save failed: {e}"),
@@ -643,10 +651,6 @@ impl App {
         }
 
         self.paint_selection(pm);
-        let selecting = self.sel.is_none() || matches!(self.drag, Drag::NewSel { .. } | Drag::Resize { .. });
-        if selecting && self.mouse.0 >= 0.0 && !self.over_bar(self.mouse) {
-            self.paint_loupe(pm);
-        }
         if self.bar_t > 0.01 {
             self.paint_bar(pm);
         }
@@ -720,75 +724,6 @@ impl App {
         let lh = size * 2.0;
         let y = if r.y - self.u(8.0) - lh >= 0.0 { r.y - self.u(8.0) - lh } else { r.y + self.u(8.0) };
         self.label(pm, &s, r.x, y, size, surf.a(0.92), txt);
-    }
-
-    fn paint_loupe(&mut self, pm: &mut PixmapMut) {
-        let (n, cell) = (15usize, (7.0 * self.k).round().max(1.0) as usize);
-        let l = n * cell;
-        let Some(mut lp) = Pixmap::new(l as u32, l as u32) else { return };
-        let (mx, my) = (self.mouse.0.floor() as i32, self.mouse.1.floor() as i32);
-        let (w, h) = (self.w as i32, self.h as i32);
-        let src = self.art.data();
-        let mut center = [0u8; 4];
-        {
-            let d = lp.data_mut();
-            for cy in 0..n {
-                for cx in 0..n {
-                    let (sx, sy) = (mx + cx as i32 - 7, my + cy as i32 - 7);
-                    let px = if sx >= 0 && sy >= 0 && sx < w && sy < h {
-                        let i = ((sy * w + sx) * 4) as usize;
-                        [src[i], src[i + 1], src[i + 2], 255]
-                    } else {
-                        [0, 0, 0, 255]
-                    };
-                    if cx == 7 && cy == 7 {
-                        center = px;
-                    }
-                    for yy in 0..cell {
-                        let row = ((cy * cell + yy) * l + cx * cell) * 4;
-                        for xx in 0..cell {
-                            d[row + xx * 4..row + xx * 4 + 4].copy_from_slice(&px);
-                        }
-                    }
-                }
-            }
-        }
-        let k = self.k;
-        {
-            let mut lpm = lp.as_mut();
-            let c0 = (7 * cell) as f32;
-            if let Some(p) = Rect::from_xywh(c0, c0, cell as f32, cell as f32).map(PathBuilder::from_rect) {
-                let cc = Rgba(center[2], center[1], center[0], 255).contrast();
-                stroke(&mut lpm, &p, cc, 1.2 * k);
-            }
-        }
-        let lf = l as f32;
-        if let (Some(mut mask), Some(cp)) = (Mask::new(l as u32, l as u32), circle(lf / 2.0, lf / 2.0, lf / 2.0)) {
-            mask.fill_path(&cp, FillRule::Winding, true, Transform::identity());
-            lp.apply_mask(&mask);
-        }
-        let off = self.u(26.0);
-        let lh = self.u(22.0);
-        let mut x = self.mouse.0 + off;
-        let mut y = self.mouse.1 + off;
-        if x + lf > self.w as f32 {
-            x = self.mouse.0 - off - lf;
-        }
-        if y + lf + lh + self.u(8.0) > self.h as f32 {
-            y = self.mouse.1 - off - lf - lh - self.u(8.0);
-        }
-        if let Some(p) = circle(x + lf / 2.0, y + lf / 2.0 + 2.0 * k, lf / 2.0 + 3.0 * k) {
-            fill(pm, &p, Rgba(0, 0, 0, 255).a(0.3));
-        }
-        pm.draw_pixmap(x as i32, y as i32, lp.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        if let Some(p) = circle(x + lf / 2.0, y + lf / 2.0, lf / 2.0) {
-            stroke(pm, &p, self.theme.accent, 2.0 * k);
-        }
-        let s = format!("{}, {}   #{:02X}{:02X}{:02X}", mx, my, center[2], center[1], center[0]);
-        let size = self.u(11.0);
-        let lw = self.label_w(&s, size);
-        let (bg, fg) = (self.theme.surface.a(0.92), self.theme.text);
-        self.label(pm, &s, x + lf / 2.0 - lw / 2.0, y + lf + self.u(8.0), size, bg, fg);
     }
 
     fn paint_bar(&mut self, pm: &mut PixmapMut) {
@@ -1325,6 +1260,12 @@ impl App {
                 }
             }
             Keysym::Return | Keysym::KP_Enter => self.finish(true, true),
+            Keysym::space => {
+                if self.sel.is_none() {
+                    self.sel = Some(self.full());
+                }
+                self.finish(true, true);
+            }
             Keysym::Left | Keysym::Right | Keysym::Up | Keysym::Down => {
                 if let Some(mut s) = self.sel {
                     let d = self.u(if shift { 10.0 } else { 1.0 });
