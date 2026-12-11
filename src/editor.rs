@@ -134,11 +134,13 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// Vesper's live palette if present, else its defaults.
+    /// ~/.config/flare/colors.json, else Vesper's live palette, else built-in defaults.
     pub fn load() -> Theme {
-        let path = format!("{}/.local/state/vesper/colors.json", std::env::var("HOME").unwrap_or_default());
-        let v: serde_json::Value = std::fs::read_to_string(path)
-            .ok()
+        let home = std::env::var("HOME").unwrap_or_default();
+        let config = std::env::var("XDG_CONFIG_HOME").unwrap_or(format!("{home}/.config"));
+        let v: serde_json::Value = [format!("{config}/flare/colors.json"), format!("{home}/.local/state/vesper/colors.json")]
+            .iter()
+            .find_map(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         let get = |k: &str, d: &str| v[k].as_str().and_then(Rgba::hex).or(Rgba::hex(d)).unwrap();
@@ -1346,7 +1348,10 @@ mod tests {
         for s in &shapes {
             let before = pm.data().to_vec();
             draw_shape(&mut pm.as_mut(), s, text.as_mut());
-            assert_ne!(before, pm.data(), "{s:?} drew nothing");
+            // text needs a font; CI machines may have none
+            if text.is_some() || !matches!(s, Shape::Text { .. }) {
+                assert_ne!(before, pm.data(), "{s:?} drew nothing");
+            }
         }
         for y in 160..230 {
             for x in 320..620 {

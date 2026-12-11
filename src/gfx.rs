@@ -159,14 +159,26 @@ pub struct Text {
 impl Text {
     /// Inter SemiBold if present, else common fallbacks. Called off the main thread.
     pub fn load() -> Option<Text> {
-        let candidates: [(&str, u32); 4] = [
+        let mut candidates: Vec<(String, u32)> = [
             ("/usr/share/fonts/inter/Inter.ttc", 12),
             ("/usr/share/fonts/noto/NotoSans-SemiBold.ttf", 0),
             ("/usr/share/fonts/noto/NotoSans-Bold.ttf", 0),
             ("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", 0),
-        ];
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
+        ]
+        .iter()
+        .map(|(p, i)| (p.to_string(), *i))
+        .collect();
+        // any other distro: ask fontconfig
+        if let Ok(out) = std::process::Command::new("fc-match").args(["-f", "%{file}\n%{index}", "sans:semibold"]).output() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let mut lines = s.lines();
+            if let (Some(f), idx) = (lines.next(), lines.next().and_then(|i| i.parse().ok()).unwrap_or(0)) {
+                candidates.push((f.to_string(), idx));
+            }
+        }
         for (path, idx) in candidates {
-            if let Ok(bytes) = std::fs::read(path) {
+            if let Ok(bytes) = std::fs::read(&path) {
                 if let Ok(font) = FontVec::try_from_vec_and_index(bytes, idx) {
                     return Some(Text { font, cache: HashMap::new() });
                 }

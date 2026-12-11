@@ -3,6 +3,11 @@ name = "flare"
 version = "0.1.0"
 edition = "2021"
 description = "Fast Wayland screenshot + annotation tool (layer-shell, wlr-screencopy, software rendering)"
+license = "MIT"
+repository = "https://github.com/riz3y0/flare"
+readme = "README.md"
+keywords = ["screenshot", "wayland", "annotation", "niri", "wlroots"]
+categories = ["multimedia::images"]
 
 [dependencies]
 smithay-client-toolkit = "0.20"

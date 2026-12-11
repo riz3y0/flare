@@ -287,6 +287,11 @@ fn place_tiles(tiles: &[Tile], img: &Pixmap, k: f32) -> Vec<R> {
         .collect()
 }
 
+fn die(msg: &str) -> ! {
+    eprintln!("flare: {msg}");
+    std::process::exit(1);
+}
+
 fn main() {
     let started = Instant::now();
     let full = std::env::args().any(|a| a == "full");
@@ -296,16 +301,16 @@ fn main() {
         rx
     });
 
-    let conn = Connection::connect_to_env().expect("flare: no Wayland display");
+    let conn = Connection::connect_to_env().unwrap_or_else(|_| die("not running under Wayland"));
     let (globals, mut queue) = registry_queue_init::<App>(&conn).expect("registry");
     let qh = queue.handle();
     let mut event_loop: EventLoop<'static, App> = EventLoop::try_new().expect("event loop");
 
     let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor");
-    let layer_shell = LayerShell::bind(&globals, &qh).expect("flare: compositor lacks wlr-layer-shell");
+    let layer_shell = LayerShell::bind(&globals, &qh).unwrap_or_else(|_| die("compositor lacks wlr-layer-shell"));
     let shm = Shm::bind(&globals, &qh).expect("wl_shm");
     let screencopy: ZwlrScreencopyManagerV1 =
-        globals.bind(&qh, 1..=3, ()).expect("flare: compositor lacks wlr-screencopy");
+        globals.bind(&qh, 1..=3, ()).unwrap_or_else(|_| die("compositor lacks wlr-screencopy (GNOME and KDE are not supported)"));
     let pool = SlotPool::new(1920 * 1080 * 4, &shm).expect("shm pool");
 
     let mut app = App {
