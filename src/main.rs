@@ -1,16 +1,20 @@
-//! flare: freeze the screen, select, annotate, copy/save. Wayland (wlr-screencopy +
-//! layer-shell), software rendered into shm so it is on screen within a few frames.
+//! flare: freeze the screen, select, annotate, copy/save. Captures with wlr-screencopy
+//! (or the xdg-desktop-portal on GNOME/KDE), shows a layer-shell overlay (or a fullscreen
+//! window), software rendered into shm so it is on screen within a few frames.
 
 mod editor;
 mod gfx;
+mod portal;
 
 use editor::{Drag, Shape, Theme, Tool, R};
 use gfx::Text;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
-    delegate_registry, delegate_seat, delegate_shm,
+    activation::{ActivationHandler, ActivationState, RequestData},
+    delegate_activation, delegate_compositor, delegate_keyboard, delegate_layer, delegate_output,
+    delegate_pointer, delegate_registry, delegate_seat, delegate_shm, delegate_xdg_shell,
+    delegate_xdg_window,
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{EventLoop, LoopHandle},
@@ -20,6 +24,7 @@ use smithay_client_toolkit::{
             protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
             Connection, Dispatch, QueueHandle, WEnum,
         },
+        protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
         protocols_wlr::screencopy::v1::client::{
             zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
             zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
@@ -36,6 +41,10 @@ use smithay_client_toolkit::{
         wlr_layer::{
             Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
             LayerSurfaceConfigure,
+        },
+        xdg::{
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+            XdgShell,
         },
         WaylandSurface,
     },
@@ -58,6 +67,21 @@ struct Capture {
     failed: bool,
 }
 
+/// The overlay: a layer-shell surface where supported, else a fullscreen window (GNOME).
+enum Surf {
+    Layer(LayerSurface),
+    Window(Window),
+}
+
+impl Surf {
+    fn wl_surface(&self) -> &wl_surface::WlSurface {
+        match self {
+            Surf::Layer(l) => l.wl_surface(),
+            Surf::Window(w) => w.wl_surface(),
+        }
+    }
+}
+
 pub struct App {
     // wayland
     conn: Connection,
@@ -70,7 +94,9 @@ pub struct App {
     shm: Shm,
     pool: Option<SlotPool>,
     bufs: Vec<Buffer>,
-    layer: Option<LayerSurface>,
+    surf: Option<Surf>,
+    viewport: Option<WpViewport>,
+    logical: (u32, u32),
     pointer: Option<ThemedPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     cursor: CursorIcon,
@@ -307,10 +333,18 @@ fn main() {
     let mut event_loop: EventLoop<'static, App> = EventLoop::try_new().expect("event loop");
 
     let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor");
-    let layer_shell = LayerShell::bind(&globals, &qh).unwrap_or_else(|_| die("compositor lacks wlr-layer-shell"));
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    // FLARE_WINDOW=xdg / FLARE_BACKEND=portal force the GNOME-style paths (for testing)
+    let layer_shell = LayerShell::bind(&globals, &qh).ok().filter(|_| env("FLARE_WINDOW") != "xdg");
+    let xdg_shell = XdgShell::bind(&globals, &qh).ok();
+    if layer_shell.is_none() && xdg_shell.is_none() {
+        die("compositor has neither layer-shell nor xdg-shell");
+    }
+    let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
+    let activation = ActivationState::bind(&globals, &qh).ok();
     let shm = Shm::bind(&globals, &qh).expect("wl_shm");
-    let screencopy: ZwlrScreencopyManagerV1 =
-        globals.bind(&qh, 1..=3, ()).unwrap_or_else(|_| die("compositor lacks wlr-screencopy (GNOME and KDE are not supported)"));
+    let screencopy: Option<ZwlrScreencopyManagerV1> =
+        globals.bind(&qh, 1..=3, ()).ok().filter(|_| env("FLARE_BACKEND") != "portal");
     let pool = SlotPool::new(1920 * 1080 * 4, &shm).expect("shm pool");
 
     let mut app = App {
@@ -324,7 +358,9 @@ fn main() {
         shm,
         pool: Some(pool),
         bufs: vec![],
-        layer: None,
+        surf: None,
+        viewport: None,
+        logical: (0, 0),
         pointer: None,
         keyboard: None,
         cursor: CursorIcon::Crosshair,
@@ -386,11 +422,14 @@ fn main() {
     app.palette = editor::palette(&app.theme);
     queue.roundtrip(&mut app).expect("roundtrip");
 
-    // pick the output: the only one, else niri's focused one
+    // pick the output: the only one, else $FLARE_OUTPUT, niri's or KWin's focused one
     let outputs: Vec<wl_output::WlOutput> = app.output_state.outputs().collect();
     let name_of = |o: &wl_output::WlOutput| app.output_state.info(o).and_then(|i| i.name);
     let output = if outputs.len() > 1 {
-        let focused = niri("FocusedOutput").and_then(|v| v["name"].as_str().map(String::from));
+        let focused = Some(env("FLARE_OUTPUT"))
+            .filter(|s| !s.is_empty())
+            .or_else(|| niri("FocusedOutput").and_then(|v| v["name"].as_str().map(String::from)))
+            .or_else(portal::kwin_active_output);
         outputs.iter().find(|o| name_of(o) == focused).or(outputs.first()).cloned()
     } else {
         outputs.first().cloned()
@@ -406,16 +445,22 @@ fn main() {
     }
 
     // capture the frozen frame
-    screencopy.capture_output(0, &output, &qh, ());
-    while !app.cap.done && !app.cap.failed {
-        queue.blocking_dispatch(&mut app).expect("dispatch");
+    if let Some(sc) = &screencopy {
+        sc.capture_output(0, &output, &qh, ());
+        while !app.cap.done && !app.cap.failed {
+            queue.blocking_dispatch(&mut app).expect("dispatch");
+        }
+        if app.cap.failed || !app.take_capture() {
+            die("screencopy failed");
+        }
+    } else {
+        let desktop = portal::screenshot().unwrap_or_else(|e| die(&e));
+        let img = crop_to_output(desktop, &app.output_state, &output);
+        app.set_image(img);
     }
-    if app.cap.failed || !app.take_capture() {
-        eprintln!("flare: screencopy failed");
-        std::process::exit(1);
-    }
-    let logical_w = info.logical_size.map(|s| s.0).unwrap_or(app.w as i32).max(1);
-    app.k = app.w as f32 / logical_w as f32;
+    let (lw, lh) = info.logical_size.unwrap_or((app.w as i32, app.h as i32));
+    app.logical = (lw.max(1) as u32, lh.max(1) as u32);
+    app.k = app.w as f32 / app.logical.0 as f32;
 
     if full {
         let r = R { x: 0.0, y: 0.0, w: app.w as f32, h: app.h as f32 };
@@ -424,15 +469,26 @@ fn main() {
     }
 
     let surface = app.compositor.create_surface(&qh);
-    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("flare"), Some(&output));
-    layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-    layer.set_exclusive_zone(-1);
-    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-    if app.k >= 2.0 && app.k.fract() == 0.0 {
-        layer.wl_surface().set_buffer_scale(app.k as i32);
-    }
-    layer.commit();
-    app.layer = Some(layer);
+    app.viewport = viewporter.as_ref().map(|vp| vp.get_viewport(&surface, &qh, ()));
+    app.surf = Some(if let Some(ls) = &layer_shell {
+        let layer = ls.create_layer_surface(&qh, surface, Layer::Overlay, Some("flare"), Some(&output));
+        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        layer.commit();
+        Surf::Layer(layer)
+    } else {
+        let win = xdg_shell.as_ref().unwrap().create_window(surface, WindowDecorations::None, &qh);
+        win.set_title("flare");
+        win.set_app_id("flare");
+        win.set_fullscreen(Some(&output));
+        win.commit();
+        // launched from a shortcut: hand over its activation token so we get focus
+        if let (Some(a), Ok(t)) = (&activation, std::env::var("XDG_ACTIVATION_TOKEN")) {
+            a.activate::<App>(win.wl_surface(), t);
+        }
+        Surf::Window(win)
+    });
 
     WaylandSource::new(conn, queue).insert(event_loop.handle()).expect("wayland source");
     while !app.exit {
@@ -466,16 +522,50 @@ impl App {
             }
         }
         drop(buf);
-        self.w = w;
-        self.h = h;
-        self.art = pm.clone();
-        self.dim = pm.clone();
-        self.shot = pm;
+        self.set_image(pm);
         true
     }
 
+    fn set_image(&mut self, pm: Pixmap) {
+        self.w = pm.width();
+        self.h = pm.height();
+        self.art = pm.clone();
+        self.dim = pm.clone();
+        self.shot = pm;
+    }
+
+    /// First and later configures: map logical size to the captured pixels.
+    fn on_configure(&mut self, lw: u32, lh: u32) {
+        if lw > 0 && lh > 0 {
+            self.logical = (lw, lh);
+        }
+        let (lw, lh) = self.logical;
+        self.k = self.w as f32 / lw as f32;
+        let surf = self.surf.as_ref().unwrap().wl_surface();
+        if let Some(vp) = &self.viewport {
+            vp.set_destination(lw as i32, lh as i32);
+        } else if self.k >= 2.0 && self.k.fract() == 0.0 {
+            surf.set_buffer_scale(self.k as i32);
+        }
+        if !self.configured {
+            self.configured = true;
+            self.last_tick = Instant::now();
+            self.draw();
+            if std::env::var_os("FLARE_DEBUG").is_some() {
+                let kind = if matches!(self.surf, Some(Surf::Layer(_))) { "layer-shell" } else { "fullscreen window" };
+                eprintln!(
+                    "flare: {kind}, image {}x{}, logical {}x{}, viewport {}",
+                    self.w, self.h, lw, lh, self.viewport.is_some()
+                );
+                eprintln!("flare: first frame committed {:?} after start", self.started.elapsed());
+            }
+        } else {
+            self.redraw();
+        }
+    }
+
     fn redraw(&mut self) {
-        if !self.configured || self.layer.is_none() {
+        if !self.configured || self.surf.is_none() {
             return;
         }
         if self.frame_pending {
@@ -515,18 +605,24 @@ impl App {
             let canvas = bufs[idx].canvas(&mut pool).unwrap();
             let mut pm = PixmapMut::from_bytes(canvas, w as u32, h as u32).unwrap();
             self.paint(&mut pm);
+            // debug: FLARE_DUMP=file.png writes every presented frame (for headless tests)
+            if let Some(path) = std::env::var_os("FLARE_DUMP") {
+                let frame = Pixmap::from_vec(pm.data_mut().to_vec(), tiny_skia::IntSize::from_wh(w as u32, h as u32).unwrap());
+                if let Some(f) = frame {
+                    let _ = std::fs::write(path, editor::encode(&f, R { x: 0.0, y: 0.0, w: w as f32, h: h as f32 }));
+                }
+            }
         }
         self.pool = Some(pool);
 
-        let layer = self.layer.as_ref().unwrap();
-        let surf = layer.wl_surface();
+        let surf = self.surf.as_ref().unwrap().wl_surface();
         surf.damage_buffer(0, 0, w, h);
         // always throttle to the compositor's frame clock; frame() redraws if still needed
         surf.frame(&self.qh, surf.clone());
         self.frame_pending = true;
         self.animating = animating;
         bufs[idx].attach_to(surf).expect("attach");
-        layer.commit();
+        surf.commit();
         self.bufs = bufs;
         self.dirty = false;
     }
@@ -542,7 +638,7 @@ impl App {
 
     /// Unmap the overlay immediately (before encoding), so closing feels instant.
     fn hide(&mut self) {
-        self.layer = None;
+        self.surf = None;
         let _ = self.conn.flush();
     }
 }
@@ -575,16 +671,60 @@ impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
         self.exit = true;
     }
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface, _: LayerSurfaceConfigure, _: u32) {
-        if !self.configured {
-            self.configured = true;
-            self.last_tick = Instant::now();
-            self.draw();
-            if std::env::var_os("FLARE_DEBUG").is_some() {
-                eprintln!("flare: first frame committed {:?} after start", self.started.elapsed());
-            }
-        }
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface, c: LayerSurfaceConfigure, _: u32) {
+        self.on_configure(c.new_size.0, c.new_size.1);
     }
+}
+
+impl WindowHandler for App {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        self.exit = true;
+    }
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window, c: WindowConfigure, _: u32) {
+        let get = |v: Option<std::num::NonZeroU32>| v.map_or(0, |n| n.get());
+        self.on_configure(get(c.new_size.0), get(c.new_size.1));
+    }
+}
+
+impl ActivationHandler for App {
+    type RequestData = RequestData;
+    fn new_token(&mut self, _: String, _: &RequestData) {}
+}
+
+impl Dispatch<WpViewporter, ()> for App {
+    fn event(_: &mut Self, _: &WpViewporter, _: <WpViewporter as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WpViewport, ()> for App {
+    fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+/// The portal returns the whole desktop; keep the part showing `output`.
+fn crop_to_output(img: Pixmap, outputs: &OutputState, output: &wl_output::WlOutput) -> Pixmap {
+    let rects: Vec<(i32, i32, i32, i32)> = outputs
+        .outputs()
+        .filter_map(|o| outputs.info(&o))
+        .filter_map(|i| Some((i.logical_position?.0, i.logical_position?.1, i.logical_size?.0, i.logical_size?.1)))
+        .collect();
+    let Some(me) = outputs.info(output) else { return img };
+    let (Some((x, y)), Some((w, h))) = (me.logical_position, me.logical_size) else { return img };
+    if rects.len() < 2 {
+        return img;
+    }
+    let minx = rects.iter().map(|r| r.0).min().unwrap();
+    let miny = rects.iter().map(|r| r.1).min().unwrap();
+    let maxx = rects.iter().map(|r| r.0 + r.2).max().unwrap();
+    let s = img.width() as f32 / (maxx - minx).max(1) as f32;
+    let (cx, cy) = (((x - minx) as f32 * s) as u32, ((y - miny) as f32 * s) as u32);
+    let cw = ((w as f32 * s) as u32).min(img.width().saturating_sub(cx));
+    let ch = ((h as f32 * s) as u32).min(img.height().saturating_sub(cy));
+    let Some(mut out) = Pixmap::new(cw, ch) else { return img };
+    let (iw, src) = (img.width() as usize, img.data());
+    for row in 0..ch as usize {
+        let s0 = ((cy as usize + row) * iw + cx as usize) * 4;
+        out.data_mut()[row * cw as usize * 4..(row + 1) * cw as usize * 4].copy_from_slice(&src[s0..s0 + cw as usize * 4]);
+    }
+    out
 }
 
 impl SeatHandler for App {
@@ -714,6 +854,9 @@ delegate_seat!(App);
 delegate_keyboard!(App);
 delegate_pointer!(App);
 delegate_layer!(App);
+delegate_xdg_shell!(App);
+delegate_xdg_window!(App);
+delegate_activation!(App);
 delegate_registry!(App);
 
 impl ProvidesRegistryState for App {

@@ -10,7 +10,8 @@ GPU context, no portal round-trip. One ~1.7 MB binary.
 
 ## Features
 
-- Select by dragging, or click a window to snap to it (niri; floating windows elsewhere);
+- Works on niri, Sway, Hyprland and other wlroots compositors, **GNOME** and **KDE Plasma**
+- Select by dragging, or click a window to snap to it (niri; floating windows on wlroots);
   click empty space for the whole screen. Resize with handles, nudge with arrow keys.
 - Tools: pencil, line, arrow, rectangle, ellipse, marker, text, numbered counters, pixelate
 - Colour wheel on right-drag, thickness on the scroll wheel, filled shapes, undo/redo
@@ -19,8 +20,17 @@ GPU context, no portal round-trip. One ~1.7 MB binary.
 
 ## Requirements
 
-A wlroots-style compositor with **wlr-screencopy** and **wlr-layer-shell**: niri, Sway,
-Hyprland, river, Wayfire, labwc… GNOME and KDE are not supported (no wlr-screencopy).
+Any Wayland desktop:
+
+| Desktop | Capture | Overlay | Open time |
+|---|---|---|---|
+| niri, Sway, Hyprland, river, Wayfire, labwc… | wlr-screencopy | layer-shell | ~30–50 ms |
+| KDE Plasma | xdg-desktop-portal | layer-shell | ~0.5–0.7 s |
+| GNOME | xdg-desktop-portal | fullscreen window | ~0.5–0.7 s |
+
+GNOME and KDE don't allow direct screen capture, so flare asks the screenshot portal,
+which is slower because the desktop encodes a PNG first. Both ship the portal by default.
+GNOME may ask once whether flare may take screenshots.
 
 Runtime: `libxkbcommon`, `wl-clipboard` (for copying), optionally `notify-send`.
 
@@ -60,6 +70,13 @@ bindsym $mod+Shift+s exec flare
 bindsym Print exec flare full
 ```
 
+**GNOME:** Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts → `+`,
+command `flare` (and another with `flare full`). To use Print, first remove it from
+Screenshots → "Take a screenshot interactively".
+
+**KDE Plasma:** System Settings → Keyboard → Shortcuts → Add New → Command or Script,
+command `flare`.
+
 `flare` opens the editor; `flare full` saves and copies the focused output instantly.
 
 ## Keys
@@ -97,8 +114,11 @@ The UI font is Inter SemiBold if installed, otherwise whatever fontconfig picks 
 - niri's IPC does not report where tiled windows sit on screen, so flare lays the
   columns out itself and picks the scroll offset whose window edges match the frozen
   frame. If a snap looks off, just drag instead.
-- `FLARE_DEBUG=1 flare` prints startup timing and the detected windows.
-- Integer output scales are handled; fractional scaling is not yet.
+- `FLARE_DEBUG=1 flare` prints the capture/overlay path, startup timing and detected windows.
+- Multiple monitors: flare opens on niri's or KWin's focused output, on GNOME the first
+  one; set `FLARE_OUTPUT=DP-1` to choose. `FLARE_BACKEND=portal` and `FLARE_WINDOW=xdg`
+  force the GNOME-style paths anywhere.
+- Fractional scaling is handled through wp_viewporter.
 
 ## License
 
