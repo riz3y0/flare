@@ -13,8 +13,13 @@ GPU context, no portal round-trip. One ~1.7 MB binary.
 - Works on niri, Sway, Hyprland and other wlroots compositors, **GNOME** and **KDE Plasma**
 - Select by dragging, or click a window to snap to it (niri; floating windows on wlroots);
   click empty space for the whole screen. Resize with handles, nudge with arrow keys.
-- Tools: pencil, line, arrow, rectangle, ellipse, marker, text, numbered counters, pixelate
-- Colour wheel on right-drag, thickness on the scroll wheel, filled shapes, undo/redo
+- Tools: pencil, marker, line, arrow, measure, rectangle, ellipse, highlight box, text,
+  callout, numbered counters, pixelate, blur, spotlight
+- Everything you draw stays editable: click it to select, drag to move, drag handles to
+  reshape, scroll to resize, right-click for colour, size, style, duplicate, layering
+- Text: multi-line, caret editing, paste, three styles (plain, outline, label),
+  double-click to edit again
+- Right-click menu with colours, sizes and every action; undo/redo for everything
 - Animated toolbar, smooth window-snap and selection transitions, size label
 - Copies PNG to the clipboard (`wl-copy`), saves to `~/Pictures/Screenshots`, notifies
 
@@ -87,15 +92,23 @@ command `flare`.
 | **Space** | copy + save (whole screen if nothing is selected) |
 | Enter / double-click | copy + save |
 | Ctrl+C / Ctrl+S | copy only / save only |
-| V P L A R E M T N B | select, pencil, line, arrow, rectangle, ellipse, marker, text, counter, pixelate |
-| scroll, `[` `]` | thickness |
-| right-drag, `1`–`7` | colour |
-| F | filled rectangles / ellipses |
+| right-click | menu: colours, sizes, shape actions, copy/save |
+| V P M L A U | select & move, pencil, marker, line, arrow, measure |
+| R E H T C N | rectangle, ellipse, highlight box, text, callout, counter |
+| B G S | pixelate, blur, spotlight |
+| scroll, `[` `]` | size of the selected element, else of the next one |
+| `1`–`7` | colour (also recolours the selected element) |
+| F | fill the selected rectangle/ellipse (or new ones) |
 | Shift while drawing | 45° lines, squares, circles |
-| arrows (Shift: ×10) | move the selection |
-| Ctrl+Z / Ctrl+Shift+Z | undo / redo |
+| Del, Ctrl+D | delete / duplicate the selected element |
+| PgUp / PgDn | bring to front / send to back |
+| arrows (Shift: ×10) | nudge the selected element, else the capture area |
+| Ctrl+Z / Ctrl+Y | undo / redo |
 | Ctrl+A | select everything |
-| Esc | cancel text / close |
+| Esc | deselect, then close |
+
+While typing: Shift+Enter new line, Tab text style, Ctrl+V paste, Ctrl+Backspace delete
+word, Enter done, Esc cancel. With the Text tool, click existing text to edit it.
 
 ## Theme
 

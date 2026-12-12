@@ -153,7 +153,7 @@ struct Glyph {
 
 pub struct Text {
     font: FontVec,
-    cache: HashMap<(char, u32), Glyph>,
+    cache: HashMap<(char, u32, u8), Glyph>,
 }
 
 impl Text {
@@ -187,14 +187,15 @@ impl Text {
         None
     }
 
-    fn glyph(&mut self, c: char, size: f32) -> &Glyph {
-        let key = (c, (size * 4.0) as u32);
+    /// Glyph rasterised at a quarter-pixel horizontal offset (subpixel positioning).
+    fn glyph(&mut self, c: char, size: f32, frac: u8) -> &Glyph {
+        let key = (c, (size * 4.0) as u32, frac);
         let font = &self.font;
         self.cache.entry(key).or_insert_with(|| {
             let scaled = font.as_scaled(PxScale::from(size));
             let id = font.glyph_id(c);
             let adv = scaled.h_advance(id);
-            let g = id.with_scale_and_position(size, ab_glyph::point(0.0, 0.0));
+            let g = id.with_scale_and_position(size, ab_glyph::point(frac as f32 / 4.0, 0.0));
             match font.outline_glyph(g) {
                 Some(og) => {
                     let b = og.px_bounds();
@@ -203,7 +204,8 @@ impl Text {
                     og.draw(|x, y, v| {
                         let i = y as usize * w + x as usize;
                         if i < cov.len() {
-                            cov[i] = (v.clamp(0.0, 1.0) * 255.0) as u8;
+                            // slight gamma lift: thin strokes stay solid on busy backgrounds
+                            cov[i] = (v.clamp(0.0, 1.0).powf(0.8) * 255.0) as u8;
                         }
                     });
                     Glyph { w, h, left: b.min.x as i32, top: b.min.y as i32, adv, cov }
@@ -213,12 +215,25 @@ impl Text {
         })
     }
 
+    fn kern(&self, prev: Option<char>, c: char, size: f32) -> f32 {
+        match prev {
+            Some(p) => self.font.as_scaled(PxScale::from(size)).kern(self.font.glyph_id(p), self.font.glyph_id(c)),
+            None => 0.0,
+        }
+    }
+
     pub fn ascent(&self, size: f32) -> f32 {
         self.font.as_scaled(PxScale::from(size)).ascent()
     }
 
     pub fn width(&mut self, s: &str, size: f32) -> f32 {
-        s.chars().map(|c| self.glyph(c, size).adv).sum()
+        let mut prev = None;
+        let mut w = 0.0;
+        for c in s.chars() {
+            w += self.kern(prev, c, size) + self.glyph(c, size, 0).adv;
+            prev = Some(c);
+        }
+        w
     }
 
     /// Draw `s` with its baseline at y.
@@ -227,9 +242,19 @@ impl Text {
         let data = pm.data_mut();
         let src = [c.2 as u32, c.1 as u32, c.0 as u32];
         let mut pen = x;
+        let mut prev = None;
         for ch in s.chars() {
-            let g = self.glyph(ch, size);
-            let gx = pen.round() as i32 + g.left;
+            pen += self.kern(prev, ch, size);
+            prev = Some(ch);
+            let base = pen.floor();
+            let mut frac = ((pen - base) * 4.0).round() as u8;
+            let mut base = base as i32;
+            if frac == 4 {
+                frac = 0;
+                base += 1;
+            }
+            let g = self.glyph(ch, size, frac);
+            let gx = base + g.left;
             let gy = y.round() as i32 + g.top;
             for row in 0..g.h as i32 {
                 let py = gy + row;
@@ -253,6 +278,51 @@ impl Text {
                 }
             }
             pen += g.adv;
+        }
+    }
+}
+
+/// Approximate gaussian blur of [x0,x1)x[y0,y1) in place: three box-blur passes each way.
+pub fn blur(data: &mut [u8], w: usize, h: usize, r: (i32, i32, i32, i32), radius: usize) {
+    let (x0, y0) = (r.0.clamp(0, w as i32) as usize, r.1.clamp(0, h as i32) as usize);
+    let (x1, y1) = (r.2.clamp(0, w as i32) as usize, r.3.clamp(0, h as i32) as usize);
+    let (rw, rh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    let rad = radius.max(1);
+    if rw < 2 || rh < 2 {
+        return;
+    }
+    let mut a = vec![0u8; rw * rh * 4];
+    for y in 0..rh {
+        let s = ((y0 + y) * w + x0) * 4;
+        a[y * rw * 4..(y + 1) * rw * 4].copy_from_slice(&data[s..s + rw * 4]);
+    }
+    let mut b = a.clone();
+    // one box pass along a line of n pixels; `at(i)` is the byte offset of pixel i
+    let pass = |src: &[u8], dst: &mut [u8], n: usize, at: &dyn Fn(usize) -> usize| {
+        let win = (2 * rad + 1) as u32;
+        for ch in 0..3 {
+            let px = |i: isize| src[at(i.clamp(0, n as isize - 1) as usize) + ch] as u32;
+            let mut sum: u32 = (-(rad as isize)..=rad as isize).map(px).sum();
+            for i in 0..n {
+                dst[at(i) + ch] = (sum / win) as u8;
+                sum += px(i as isize + rad as isize + 1);
+                sum -= px(i as isize - rad as isize);
+            }
+        }
+    };
+    for _ in 0..3 {
+        for y in 0..rh {
+            pass(&a, &mut b, rw, &|i| (y * rw + i) * 4);
+        }
+        for x in 0..rw {
+            pass(&b, &mut a, rh, &|i| (i * rw + x) * 4);
+        }
+    }
+    for y in 0..rh {
+        let s = ((y0 + y) * w + x0) * 4;
+        data[s..s + rw * 4].copy_from_slice(&a[y * rw * 4..(y + 1) * rw * 4]);
+        for px in data[s..s + rw * 4].chunks_exact_mut(4) {
+            px[3] = 255;
         }
     }
 }

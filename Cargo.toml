@@ -1,6 +1,6 @@
 [package]
 name = "flare"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Fast Wayland screenshot + annotation tool (layer-shell, wlr-screencopy, software rendering)"
 license = "MIT"

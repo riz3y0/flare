@@ -5,8 +5,10 @@
 mod editor;
 mod gfx;
 mod portal;
+mod shapes;
 
-use editor::{Drag, Shape, Theme, Tool, R};
+use editor::{Drag, Edit, Menu, Theme, Tool, R};
+use shapes::{Shape, TextStyle};
 use gfx::Text;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::{
@@ -136,13 +138,20 @@ pub struct App {
     thick: f32,
     fill: bool,
     shapes: Vec<Shape>,
-    redo: Vec<Shape>,
+    history: Vec<Vec<Shape>>,
+    future: Vec<Vec<Shape>>,
     cur: Option<Shape>,
-    editing: Option<((f32, f32), String)>,
-    picker: Option<(f32, f32)>,
-    picker_at: (f32, f32),
-    picker_t: f32,
-    picker_hot: Option<usize>,
+    editing: Option<Edit>,
+    selected: Option<usize>,
+    lifted: Option<usize>,
+    hover_shape: Option<usize>,
+    drag_orig: Option<Shape>,
+    menu: Option<Menu>,
+    menu_t: f32,
+    menu_hot: Option<(usize, usize)>,
+    caret_on: bool,
+    caret_timer: bool,
+    text_style: TextStyle,
     t_open: f32,
     bar_t: f32,
     bar_pos: (f32, f32),
@@ -398,13 +407,20 @@ fn main() {
         thick: 4.0,
         fill: false,
         shapes: vec![],
-        redo: vec![],
+        history: vec![],
+        future: vec![],
         cur: None,
         editing: None,
-        picker: None,
-        picker_at: (0.0, 0.0),
-        picker_t: 0.0,
-        picker_hot: None,
+        selected: None,
+        lifted: None,
+        hover_shape: None,
+        drag_orig: None,
+        menu: None,
+        menu_t: 0.0,
+        menu_hot: None,
+        caret_on: true,
+        caret_timer: false,
+        text_style: TextStyle::Outline,
         t_open: 0.0,
         bar_t: 0.0,
         bar_pos: (0.0, 0.0),
