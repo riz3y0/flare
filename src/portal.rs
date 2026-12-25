@@ -12,8 +12,12 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// Ask the portal for a non-interactive screenshot of the whole desktop.
-pub fn screenshot() -> Result<Pixmap, String> {
+/// Make a portal request and wait for its response: (code, results), where code 0 is
+/// success and 1 means the user cancelled. `call` gets the portal and the handle token.
+fn request(
+    interface: &str,
+    call: impl FnOnce(&Proxy, &str) -> zbus::Result<OwnedObjectPath>,
+) -> Result<(u32, HashMap<String, OwnedValue>), String> {
     let conn = Connection::session().map_err(err)?;
     let token = format!("flare{}", std::process::id());
     // subscribe to the Request's Response before calling, so it cannot be missed
@@ -23,20 +27,22 @@ pub fn screenshot() -> Result<Pixmap, String> {
         .map_err(err)?;
     let mut responses = request.receive_signal("Response").map_err(err)?;
 
-    let portal = Proxy::new(
-        &conn,
-        "org.freedesktop.portal.Desktop",
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Screenshot",
-    )
-    .map_err(err)?;
-    let mut opts: HashMap<&str, Value> = HashMap::new();
-    opts.insert("handle_token", Value::from(token.as_str()));
-    opts.insert("interactive", Value::from(false));
-    let _: OwnedObjectPath = portal.call("Screenshot", &("", opts)).map_err(err)?;
+    let portal = Proxy::new(&conn, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", interface)
+        .map_err(err)?;
+    call(&portal, &token).map_err(err)?;
 
     let msg = responses.next().ok_or("portal sent no response")?;
-    let (code, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize().map_err(err)?;
+    msg.body().deserialize().map_err(err)
+}
+
+/// Ask the portal for a non-interactive screenshot of the whole desktop.
+pub fn screenshot() -> Result<Pixmap, String> {
+    let (code, results) = request("org.freedesktop.portal.Screenshot", |portal, token| {
+        let mut opts: HashMap<&str, Value> = HashMap::new();
+        opts.insert("handle_token", Value::from(token));
+        opts.insert("interactive", Value::from(false));
+        portal.call("Screenshot", &("", opts))
+    })?;
     if code != 0 {
         return Err(format!("portal refused the screenshot (code {code}); allow screenshots for flare in your desktop's privacy settings"));
     }
@@ -54,7 +60,28 @@ pub fn screenshot() -> Result<Pixmap, String> {
     img
 }
 
-fn uri_path(uri: &str) -> Option<PathBuf> {
+/// Let the user choose images in the desktop's file dialog. Empty when cancelled.
+pub fn pick_images() -> Result<Vec<PathBuf>, String> {
+    let (code, results) = request("org.freedesktop.portal.FileChooser", |portal, token| {
+        let types = ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"];
+        let mimes: Vec<(u32, &str)> = types.iter().map(|t| (1, *t)).collect();
+        let mut opts: HashMap<&str, Value> = HashMap::new();
+        opts.insert("handle_token", Value::from(token));
+        opts.insert("multiple", Value::from(true));
+        opts.insert("filters", Value::from(vec![("Images", mimes)]));
+        portal.call("OpenFile", &("", "Insert image", opts))
+    })?;
+    match code {
+        0 => {}
+        1 => return Ok(vec![]),
+        _ => return Err("the file dialog failed".into()),
+    }
+    let uris = results.get("uris").and_then(|v| Vec::<String>::try_from(v.clone()).ok()).ok_or("the file dialog returned no files")?;
+    Ok(uris.iter().filter_map(|u| uri_path(u)).collect())
+}
+
+/// file:// URI -> path, undoing %-escapes.
+pub fn uri_path(uri: &str) -> Option<PathBuf> {
     let raw = uri.strip_prefix("file://")?.as_bytes();
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;

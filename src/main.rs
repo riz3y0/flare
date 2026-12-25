@@ -4,12 +4,14 @@
 
 mod editor;
 mod gfx;
+mod picture;
 mod portal;
 mod shapes;
 
 use editor::{Drag, Edit, Menu, Theme, Tool, R};
 use shapes::{Shape, TextStyle};
 use gfx::Text;
+use picture::Incoming;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -19,7 +21,7 @@ use smithay_client_toolkit::{
     delegate_xdg_window,
     output::{OutputHandler, OutputState},
     reexports::{
-        calloop::{EventLoop, LoopHandle},
+        calloop::{self, EventLoop, LoopHandle},
         calloop_wayland_source::WaylandSource,
         client::{
             globals::registry_queue_init,
@@ -93,6 +95,11 @@ pub struct App {
     seat_state: SeatState,
     output_state: OutputState,
     compositor: CompositorState,
+    layer_shell: Option<LayerShell>,
+    xdg_shell: Option<XdgShell>,
+    viewporter: Option<WpViewporter>,
+    activation: Option<ActivationState>,
+    output: Option<wl_output::WlOutput>,
     shm: Shm,
     pool: Option<SlotPool>,
     bufs: Vec<Buffer>,
@@ -152,6 +159,10 @@ pub struct App {
     caret_on: bool,
     caret_timer: bool,
     text_style: TextStyle,
+    text_font: u8,
+    // images on their way in from the file dialog or the clipboard
+    incoming: calloop::channel::Sender<Incoming>,
+    fetching: bool,
     t_open: f32,
     bar_t: f32,
     bar_pos: (f32, f32),
@@ -355,6 +366,7 @@ fn main() {
     let screencopy: Option<ZwlrScreencopyManagerV1> =
         globals.bind(&qh, 1..=3, ()).ok().filter(|_| env("FLARE_BACKEND") != "portal");
     let pool = SlotPool::new(1920 * 1080 * 4, &shm).expect("shm pool");
+    let (incoming, incoming_rx) = calloop::channel::channel();
 
     let mut app = App {
         conn: conn.clone(),
@@ -364,6 +376,11 @@ fn main() {
         seat_state: SeatState::new(&globals, &qh),
         output_state: OutputState::new(&globals, &qh),
         compositor,
+        layer_shell,
+        xdg_shell,
+        viewporter,
+        activation,
+        output: None,
         shm,
         pool: Some(pool),
         bufs: vec![],
@@ -421,6 +438,9 @@ fn main() {
         caret_on: true,
         caret_timer: false,
         text_style: TextStyle::Outline,
+        text_font: 0,
+        incoming,
+        fetching: false,
         t_open: 0.0,
         bar_t: 0.0,
         bar_pos: (0.0, 0.0),
@@ -484,28 +504,17 @@ fn main() {
         return;
     }
 
-    let surface = app.compositor.create_surface(&qh);
-    app.viewport = viewporter.as_ref().map(|vp| vp.get_viewport(&surface, &qh, ()));
-    app.surf = Some(if let Some(ls) = &layer_shell {
-        let layer = ls.create_layer_surface(&qh, surface, Layer::Overlay, Some("flare"), Some(&output));
-        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-        layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-        layer.commit();
-        Surf::Layer(layer)
-    } else {
-        let win = xdg_shell.as_ref().unwrap().create_window(surface, WindowDecorations::None, &qh);
-        win.set_title("flare");
-        win.set_app_id("flare");
-        win.set_fullscreen(Some(&output));
-        win.commit();
-        // launched from a shortcut: hand over its activation token so we get focus
-        if let (Some(a), Ok(t)) = (&activation, std::env::var("XDG_ACTIVATION_TOKEN")) {
-            a.activate::<App>(win.wl_surface(), t);
-        }
-        Surf::Window(win)
-    });
+    app.output = Some(output);
+    app.open_surface();
 
+    event_loop
+        .handle()
+        .insert_source(incoming_rx, |ev, _, app| {
+            if let calloop::channel::Event::Msg(got) = ev {
+                app.receive(got);
+            }
+        })
+        .expect("image channel");
     WaylandSource::new(conn, queue).insert(event_loop.handle()).expect("wayland source");
     while !app.exit {
         event_loop.dispatch(None, &mut app).expect("event loop");
@@ -516,6 +525,34 @@ fn main() {
 }
 
 impl App {
+    /// Put the overlay on screen: at startup, and again after the file dialog.
+    fn open_surface(&mut self) {
+        let (qh, output) = (self.qh.clone(), self.output.as_ref());
+        self.bufs.clear();
+        self.frame_pending = false;
+        let surface = self.compositor.create_surface(&qh);
+        self.viewport = self.viewporter.as_ref().map(|vp| vp.get_viewport(&surface, &qh, ()));
+        self.surf = Some(if let Some(ls) = &self.layer_shell {
+            let layer = ls.create_layer_surface(&qh, surface, Layer::Overlay, Some("flare"), output);
+            layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+            layer.set_exclusive_zone(-1);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+            layer.commit();
+            Surf::Layer(layer)
+        } else {
+            let win = self.xdg_shell.as_ref().unwrap().create_window(surface, WindowDecorations::None, &qh);
+            win.set_title("flare");
+            win.set_app_id("flare");
+            win.set_fullscreen(output);
+            win.commit();
+            // launched from a shortcut: hand over its activation token so we get focus
+            if let (Some(a), Ok(t)) = (&self.activation, std::env::var("XDG_ACTIVATION_TOKEN")) {
+                a.activate::<App>(win.wl_surface(), t);
+            }
+            Surf::Window(win)
+        });
+    }
+
     /// Copy the screencopy buffer into BGRA pixmaps.
     fn take_capture(&mut self) -> bool {
         let Some((fmt, w, h, stride)) = self.cap.fmt else { return false };
@@ -557,7 +594,7 @@ impl App {
         }
         let (lw, lh) = self.logical;
         self.k = self.w as f32 / lw as f32;
-        let surf = self.surf.as_ref().unwrap().wl_surface();
+        let Some(surf) = self.surf.as_ref().map(Surf::wl_surface) else { return };
         if let Some(vp) = &self.viewport {
             vp.set_destination(lw as i32, lh as i32);
         } else if self.k >= 2.0 && self.k.fract() == 0.0 {
@@ -654,7 +691,11 @@ impl App {
 
     /// Unmap the overlay immediately (before encoding), so closing feels instant.
     fn hide(&mut self) {
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
         self.surf = None;
+        self.configured = false;
         let _ = self.conn.flush();
     }
 }
@@ -664,7 +705,11 @@ impl App {
 impl CompositorHandler for App {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
+        // a late callback may belong to an overlay that was closed for the file dialog
+        if !self.configured || self.surf.as_ref().is_none_or(|s| s.wl_surface() != surface) {
+            return;
+        }
         self.frame_pending = false;
         if self.dirty || self.animating {
             self.draw();
@@ -752,7 +797,7 @@ impl SeatHandler for App {
         if cap == Capability::Keyboard && self.keyboard.is_none() {
             self.keyboard = self
                 .seat_state
-                .get_keyboard_with_repeat(qh, &seat, None, self.loop_handle.clone(), Box::new(|app: &mut App, _, ev| app.key(ev)))
+                .get_keyboard_with_repeat(qh, &seat, None, self.loop_handle.clone(), Box::new(|app: &mut App, _, ev| app.key_repeat(ev)))
                 .ok();
         }
         if cap == Capability::Pointer && self.pointer.is_none() {
@@ -774,7 +819,7 @@ impl KeyboardHandler for App {
         self.key(ev);
     }
     fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
-        self.key(ev);
+        self.key_repeat(ev);
     }
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {

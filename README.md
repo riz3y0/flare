@@ -6,7 +6,7 @@ Space to copy it and save it.
 
 flare captures the screen itself (wlr-screencopy) and draws on a layer-shell overlay
 on the CPU with [tiny-skia](https://github.com/RazrFalcon/tiny-skia). No GTK, no Qt, no
-GPU context, no portal round-trip. One ~1.7 MB binary.
+GPU context, no portal round-trip. One ~5.4 MB binary, fonts included.
 
 ## Features
 
@@ -15,9 +15,12 @@ GPU context, no portal round-trip. One ~1.7 MB binary.
   click empty space for the whole screen. Resize with handles, nudge with arrow keys.
 - Tools: pencil, marker, line, arrow, measure, rectangle, ellipse, highlight box, text,
   callout, numbered counters, pixelate, blur, spotlight
+- Attach images: pick files from the toolbar, or paste a copied picture or file; move,
+  resize and layer them like anything else you draw
 - Everything you draw stays editable: click it to select, drag to move, drag handles to
   reshape, scroll to resize, right-click for colour, size, style, duplicate, layering
-- Text: multi-line, caret editing, paste, three styles (plain, outline, label),
+- Lines and arrows bend: drag the handle in the middle
+- Text: 20 fonts, multi-line, caret editing, paste, three styles (plain, outline, label),
   double-click to edit again
 - Right-click menu with colours, sizes and every action; undo/redo for everything
 - Animated toolbar, smooth window-snap and selection transitions, size label
@@ -96,6 +99,8 @@ command `flare`.
 | V P M L A U | select & move, pencil, marker, line, arrow, measure |
 | R E H T C N | rectangle, ellipse, highlight box, text, callout, counter |
 | B G S | pixelate, blur, spotlight |
+| I, Ctrl+V | attach an image from a file / from the clipboard |
+| Ctrl+F (Shift: back) | next font for the selected text, else for new text |
 | scroll, `[` `]` | size of the selected element, else of the next one |
 | `1`–`7` | colour (also recolours the selected element) |
 | F | fill the selected rectangle/ellipse (or new ones) |
@@ -107,8 +112,9 @@ command `flare`.
 | Ctrl+A | select everything |
 | Esc | deselect, then close |
 
-While typing: Shift+Enter new line, Tab text style, Ctrl+V paste, Ctrl+Backspace delete
-word, Enter done, Esc cancel. With the Text tool, click existing text to edit it.
+While typing: Shift+Enter new line, Tab text style, Ctrl+F font, Ctrl+V paste,
+Ctrl+Backspace delete word, Enter done, Esc cancel. With the Text tool, click existing
+text to edit it.
 
 ## Theme
 
@@ -119,8 +125,9 @@ Colours come from `~/.config/flare/colors.json` (all keys optional, `#rrggbb`):
   "highest": "#3a3f48", "text": "#e1e2e8", "outline": "#5d6168" }
 ```
 
-The UI font is Inter SemiBold if installed, otherwise whatever fontconfig picks for
-`sans:semibold`.
+The UI font, also the "Default" text font, is Inter SemiBold if installed, otherwise
+whatever fontconfig picks for `sans:semibold`. The other 19 text fonts are built in; their
+licences are in [`assets/fonts`](assets/fonts).
 
 ## Notes
 

@@ -1,7 +1,7 @@
 //! Drawing helpers. Canvas bytes are BGRA (wl_shm XRGB8888, little-endian) while
 //! tiny-skia believes they are RGBA, so every colour swaps R and B on the way in.
 
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
+use ab_glyph::{Font, FontArc, FontVec, OutlineCurve, PxScale, ScaleFont};
 use std::collections::HashMap;
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, PixmapMut, Stroke, Transform,
@@ -31,6 +31,10 @@ impl Rgba {
     /// black or white, whichever reads on top of self
     pub fn contrast(self) -> Rgba {
         if self.lum() > 0.6 { Rgba(20, 20, 24, 255) } else { Rgba(255, 255, 255, 255) }
+    }
+    /// Soft edge that separates self from a busy background: dark, unless self is dark.
+    pub fn halo(self) -> Rgba {
+        if self.lum() < 0.3 { Rgba(255, 255, 255, 255) } else { Rgba(0, 0, 0, 255) }
     }
 }
 
@@ -93,6 +97,21 @@ pub fn shadow(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, k: f32
     }
 }
 
+/// Soft drop shadow under a path that is about to be stroked `w` wide.
+pub fn stroke_shadow(pm: &mut PixmapMut, path: &Path, w: f32) {
+    let soft = (w * 0.45).clamp(1.5, 6.0);
+    let t = Transform::from_translate(0.0, (w * 0.22).clamp(0.8, 3.0));
+    for i in 1..=3 {
+        let s = Stroke {
+            width: w + soft * i as f32 * 0.8,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        pm.stroke_path(path, &paint(Rgba(0, 0, 0, 255).a(0.09)), &s, t, None);
+    }
+}
+
 /// dst = src darkened by `a` (0 = untouched, 1 = black). Alpha stays opaque.
 pub fn darken(src: &[u8], dst: &mut [u8], a: f32) {
     let f = ((1.0 - a.clamp(0.0, 1.0)) * 256.0) as u32;
@@ -142,6 +161,30 @@ pub fn pixelate(data: &mut [u8], w: usize, h: usize, r: (i32, i32, i32, i32), bl
     }
 }
 
+/// Fonts offered for text, in menu order. Id 0 is the system UI font; the rest are bundled.
+pub const FONTS: [(&str, &[u8]); 20] = [
+    ("Default", b""),
+    ("Nunito", include_bytes!("../assets/fonts/Nunito.ttf")),
+    ("Poppins", include_bytes!("../assets/fonts/Poppins.ttf")),
+    ("Space Grotesk", include_bytes!("../assets/fonts/SpaceGrotesk.ttf")),
+    ("Roboto Slab", include_bytes!("../assets/fonts/RobotoSlab.ttf")),
+    ("Comic Neue", include_bytes!("../assets/fonts/ComicNeue.ttf")),
+    ("Fredoka", include_bytes!("../assets/fonts/Fredoka.ttf")),
+    ("Shantell Sans", include_bytes!("../assets/fonts/ShantellSans.ttf")),
+    ("Patrick Hand", include_bytes!("../assets/fonts/PatrickHand.ttf")),
+    ("Architects Daughter", include_bytes!("../assets/fonts/ArchitectsDaughter.ttf")),
+    ("Kalam", include_bytes!("../assets/fonts/Kalam.ttf")),
+    ("Caveat", include_bytes!("../assets/fonts/Caveat.ttf")),
+    ("Gloria Hallelujah", include_bytes!("../assets/fonts/GloriaHallelujah.ttf")),
+    ("Permanent Marker", include_bytes!("../assets/fonts/PermanentMarker.ttf")),
+    ("Pacifico", include_bytes!("../assets/fonts/Pacifico.ttf")),
+    ("Bangers", include_bytes!("../assets/fonts/Bangers.ttf")),
+    ("Bebas Neue", include_bytes!("../assets/fonts/BebasNeue.ttf")),
+    ("Cinzel", include_bytes!("../assets/fonts/Cinzel.ttf")),
+    ("JetBrains Mono", include_bytes!("../assets/fonts/JetBrainsMono.ttf")),
+    ("Silkscreen", include_bytes!("../assets/fonts/Silkscreen.ttf")),
+];
+
 struct Glyph {
     w: usize,
     h: usize,
@@ -151,14 +194,40 @@ struct Glyph {
     cov: Vec<u8>,
 }
 
+struct Face {
+    font: FontArc,
+    /// size multiplier that makes this face look as big as the UI font
+    scale: f32,
+}
+
 pub struct Text {
-    font: FontVec,
-    cache: HashMap<(char, u32, u8), Glyph>,
+    /// indexed by font id, same order as `FONTS`
+    faces: Vec<Face>,
+    cache: HashMap<(char, u8, u32, u8), Glyph>,
+}
+
+/// Mean of x-height and cap height, as a fraction of the pixel size.
+fn optical_height(f: &FontArc) -> f32 {
+    let h = |c| f.outline(f.glyph_id(c)).map_or(0.0, |o| (o.bounds.min.y - o.bounds.max.y).abs());
+    (h('x') + h('H')) / 2.0 / f.height_unscaled()
 }
 
 impl Text {
-    /// Inter SemiBold if present, else common fallbacks. Called off the main thread.
+    /// Inter SemiBold for the UI if present, else common fallbacks, else the bundled Nunito.
+    /// Called off the main thread.
     pub fn load() -> Option<Text> {
+        let ui = Self::system_font().or_else(|| FontArc::try_from_slice(FONTS[1].1).ok())?;
+        let size = optical_height(&ui);
+        let mut faces = vec![Face { font: ui, scale: 1.0 }];
+        for (_, bytes) in &FONTS[1..] {
+            let font = FontArc::try_from_slice(bytes).ok()?;
+            let scale = size / optical_height(&font);
+            faces.push(Face { font, scale: if scale.is_normal() { scale } else { 1.0 } });
+        }
+        Some(Text { faces, cache: HashMap::new() })
+    }
+
+    fn system_font() -> Option<FontArc> {
         let mut candidates: Vec<(String, u32)> = [
             ("/usr/share/fonts/inter/Inter.ttc", 12),
             ("/usr/share/fonts/noto/NotoSans-SemiBold.ttf", 0),
@@ -180,18 +249,27 @@ impl Text {
         for (path, idx) in candidates {
             if let Ok(bytes) = std::fs::read(&path) {
                 if let Ok(font) = FontVec::try_from_vec_and_index(bytes, idx) {
-                    return Some(Text { font, cache: HashMap::new() });
+                    return Some(FontArc::new(font));
                 }
             }
         }
         None
     }
 
+    /// The face that draws `c`: the requested one, or the UI font when it lacks the glyph.
+    fn face_for(&self, c: char, font: u8) -> u8 {
+        match self.faces.get(font as usize) {
+            Some(f) if f.font.glyph_id(c).0 != 0 => font,
+            _ => 0,
+        }
+    }
+
     /// Glyph rasterised at a quarter-pixel horizontal offset (subpixel positioning).
-    fn glyph(&mut self, c: char, size: f32, frac: u8) -> &Glyph {
-        let key = (c, (size * 4.0) as u32, frac);
-        let font = &self.font;
-        self.cache.entry(key).or_insert_with(|| {
+    fn glyph(&mut self, c: char, font: u8, size: f32, frac: u8) -> &Glyph {
+        let id = self.face_for(c, font);
+        let face = &self.faces[id as usize];
+        self.cache.entry((c, id, (size * 4.0) as u32, frac)).or_insert_with(|| {
+            let (font, size) = (&face.font, size * face.scale);
             let scaled = font.as_scaled(PxScale::from(size));
             let id = font.glyph_id(c);
             let adv = scaled.h_advance(id);
@@ -215,36 +293,88 @@ impl Text {
         })
     }
 
-    fn kern(&self, prev: Option<char>, c: char, size: f32) -> f32 {
+    fn kern(&self, prev: Option<char>, c: char, font: u8, size: f32) -> f32 {
+        let id = self.face_for(c, font);
         match prev {
-            Some(p) => self.font.as_scaled(PxScale::from(size)).kern(self.font.glyph_id(p), self.font.glyph_id(c)),
-            None => 0.0,
+            Some(p) if self.face_for(p, font) == id => {
+                let f = &self.faces[id as usize];
+                f.font.as_scaled(PxScale::from(size * f.scale)).kern(f.font.glyph_id(p), f.font.glyph_id(c))
+            }
+            _ => 0.0,
         }
     }
 
+    /// Baseline offset from the top of a line; the same for every font so switching doesn't jump.
     pub fn ascent(&self, size: f32) -> f32 {
-        self.font.as_scaled(PxScale::from(size)).ascent()
+        self.faces[0].font.as_scaled(PxScale::from(size)).ascent()
     }
 
     pub fn width(&mut self, s: &str, size: f32) -> f32 {
+        self.width_in(0, s, size)
+    }
+
+    pub fn width_in(&mut self, font: u8, s: &str, size: f32) -> f32 {
         let mut prev = None;
         let mut w = 0.0;
         for c in s.chars() {
-            w += self.kern(prev, c, size) + self.glyph(c, size, 0).adv;
+            w += self.kern(prev, c, font, size) + self.glyph(c, font, size, 0).adv;
             prev = Some(c);
         }
         w
     }
 
-    /// Draw `s` with its baseline at y.
+    /// Outlines of `s` as one path, lined up with what `draw_in` paints.
+    pub fn path_in(&mut self, font: u8, s: &str, x: f32, y: f32, size: f32) -> Option<Path> {
+        let (mut pen, y) = (x, y.round());
+        let mut prev = None;
+        let mut pb = PathBuilder::new();
+        for c in s.chars() {
+            pen += self.kern(prev, c, font, size);
+            prev = Some(c);
+            let face = &self.faces[self.face_for(c, font) as usize];
+            let k = size * face.scale / face.font.height_unscaled();
+            let at = |p: ab_glyph::Point| (pen + p.x * k, y - p.y * k);
+            let mut last = None;
+            for curve in face.font.outline(face.font.glyph_id(c)).map(|o| o.curves).unwrap_or_default() {
+                let (OutlineCurve::Line(start, end)
+                | OutlineCurve::Quad(start, _, end)
+                | OutlineCurve::Cubic(start, _, _, end)) = curve;
+                if last != Some(start) {
+                    if last.is_some() {
+                        pb.close();
+                    }
+                    pb.move_to(at(start).0, at(start).1);
+                }
+                last = Some(end);
+                let e = at(end);
+                match curve {
+                    OutlineCurve::Line(..) => pb.line_to(e.0, e.1),
+                    OutlineCurve::Quad(_, q, _) => pb.quad_to(at(q).0, at(q).1, e.0, e.1),
+                    OutlineCurve::Cubic(_, q, r, _) => pb.cubic_to(at(q).0, at(q).1, at(r).0, at(r).1, e.0, e.1),
+                }
+            }
+            if last.is_some() {
+                pb.close();
+            }
+            pen += self.glyph(c, font, size, 0).adv;
+        }
+        pb.finish()
+    }
+
+    /// Draw `s` in the UI font with its baseline at y.
     pub fn draw(&mut self, pm: &mut PixmapMut, s: &str, x: f32, y: f32, size: f32, c: Rgba) {
+        self.draw_in(0, pm, s, x, y, size, c);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_in(&mut self, font: u8, pm: &mut PixmapMut, s: &str, x: f32, y: f32, size: f32, c: Rgba) {
         let (pw, ph) = (pm.width() as i32, pm.height() as i32);
         let data = pm.data_mut();
         let src = [c.2 as u32, c.1 as u32, c.0 as u32];
         let mut pen = x;
         let mut prev = None;
         for ch in s.chars() {
-            pen += self.kern(prev, ch, size);
+            pen += self.kern(prev, ch, font, size);
             prev = Some(ch);
             let base = pen.floor();
             let mut frac = ((pen - base) * 4.0).round() as u8;
@@ -253,7 +383,7 @@ impl Text {
                 frac = 0;
                 base += 1;
             }
-            let g = self.glyph(ch, size, frac);
+            let g = self.glyph(ch, font, size, frac);
             let gx = base + g.left;
             let gy = y.round() as i32 + g.top;
             for row in 0..g.h as i32 {

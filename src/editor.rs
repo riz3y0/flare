@@ -1,7 +1,8 @@
 //! Editor: capture selection, tools, toolbar, context menu, element editing, input.
 
-use crate::gfx::{self, circle, fill, poly, rrect, shadow, stroke, Rgba, Text};
+use crate::gfx::{self, circle, fill, poly, rrect, shadow, stroke, Rgba, Text, FONTS};
 use crate::shapes::{caret_pos, dist, LineKind, Shape, TextStyle, P};
+use crate::picture::{Incoming, Picture};
 use crate::App;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::seat::{
@@ -118,6 +119,8 @@ const TOOLS: [(Tool, &str, char); 15] = [
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Item {
     Tool(Tool),
+    Image,
+    Font,
     Color(usize),
     Undo,
     Copy,
@@ -142,7 +145,9 @@ pub enum Drag {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
     EditText,
+    Font,
     Style,
+    Image,
     Fill,
     Heads,
     Duplicate,
@@ -164,6 +169,7 @@ enum Row {
     Colors,
     Sizes,
     Sep,
+    Font(u8),
     Act(Act),
 }
 
@@ -301,12 +307,20 @@ fn tip(it: Item) -> Option<String> {
             let (_, name, key) = TOOLS.iter().find(|x| x.0 == t)?;
             format!("{name}   {key}")
         }
+        Item::Image => "Insert image   I".into(),
+        Item::Font => "Font   Ctrl+F".into(),
         Item::Undo => "Undo   Ctrl+Z".into(),
         Item::Copy => "Copy   Ctrl+C".into(),
         Item::Save => "Save   Ctrl+S".into(),
         Item::Close => "Close   Esc".into(),
         _ => return None,
     })
+}
+
+/// The font after (or before) `f` in the list, wrapping around.
+fn cycle_font(f: u8, back: bool) -> u8 {
+    let n = FONTS.len() as u8;
+    (f + if back { n - 1 } else { 1 }) % n
 }
 
 fn clipboard_text() -> Option<String> {
@@ -428,6 +442,15 @@ fn icon(pm: &mut PixmapMut, it: Item, cx: f32, cy: f32, s: f32, c: Rgba, filled:
                 fill(pm, &p, c);
             }
         }
+        Item::Image => {
+            if let Some(p) = rr(-8.0, -6.5, 16.0, 13.0, 2.5) {
+                stroke(pm, &p, c, lw);
+            }
+            if let Some(p) = circle(cx - 3.6 * s, cy - 2.4 * s, 1.5 * s) {
+                fill(pm, &p, c);
+            }
+            st(pm, &[(-6.5, 5.0), (-2.6, 1.0), (-0.4, 3.0), (3.2, -1.4), (7.2, 3.0)], false);
+        }
         Item::Undo => {
             let mut pb = PathBuilder::new();
             pb.move_to(cx + 6.0 * s, cy + 6.0 * s);
@@ -453,7 +476,8 @@ fn icon(pm: &mut PixmapMut, it: Item, cx: f32, cy: f32, s: f32, c: Rgba, filled:
             st(pm, &[(-5.0, -5.0), (5.0, 5.0)], false);
             st(pm, &[(5.0, -5.0), (-5.0, 5.0)], false);
         }
-        Item::Color(_) | Item::Sep => {}
+        // drawn by paint_bar: the font button shows the font itself
+        Item::Font | Item::Color(_) | Item::Sep => {}
     }
 }
 
@@ -510,7 +534,7 @@ impl App {
     }
     fn items(&self) -> Vec<Item> {
         let mut v: Vec<Item> = TOOLS.iter().map(|t| Item::Tool(t.0)).collect();
-        v.push(Item::Sep);
+        v.extend([Item::Image, Item::Font, Item::Sep]);
         v.extend((0..self.palette.len()).map(Item::Color));
         v.push(Item::Sep);
         v.extend([Item::Undo, Item::Copy, Item::Save, Item::Close]);
@@ -520,12 +544,17 @@ impl App {
         let (pad, bh) = (self.u(6.0), self.u(36.0));
         let mut x = o.0 + pad;
         let mut v = vec![];
-        for it in self.items() {
-            let w = self.u(match it {
-                Item::Color(_) => 27.0,
-                Item::Sep => 13.0,
-                _ => 36.0,
-            });
+        let items = self.items();
+        let units = |it: &Item| match it {
+            Item::Color(_) => 27.0,
+            Item::Sep => 13.0,
+            _ => 36.0,
+        };
+        // squeeze the buttons together where the bar would not fit the screen
+        let total = self.u(items.iter().map(units).sum());
+        let squeeze = ((self.w as f32 - 2.0 * (pad + self.u(12.0))) / total).clamp(0.4, 1.0);
+        for it in items {
+            let w = self.u(units(&it)) * squeeze;
             v.push((it, R { x, y: o.1 + pad, w, h: bh }));
             x += w;
         }
@@ -731,13 +760,13 @@ impl App {
         let (k, acc, caret_on) = (self.k, self.theme.accent, self.caret_on);
         let (Some(e), Some(t)) = (&self.editing, self.text.as_mut()) else { return };
         e.shape.draw(pm, Some(&mut *t));
-        let Shape::Text { p, s, size, c, style, .. } = &e.shape else { return };
+        let Shape::Text { p, s, size, font, c, style, .. } = &e.shape else { return };
         let b = e.shape.bounds(Some(&mut *t)).grow(4.0 * k);
         if let Some(path) = rrect(b.x, b.y, b.w, b.h, 6.0 * k) {
             dashed(pm, &path, acc.a(0.8), 1.3 * k, k);
         }
         if caret_on {
-            let (x, y) = caret_pos(t, s, e.caret, *p, *size);
+            let (x, y) = caret_pos(t, s, e.caret, *p, *font, *size);
             let cc = if *style == TextStyle::Label { c.contrast() } else { *c };
             if let Some(path) = poly(0.0, 0.0, 1.0, &[(x + k, y), (x + k, y + size * 1.2)], false) {
                 stroke(pm, &path, cc, (size * 0.08).max(1.5 * k));
@@ -782,7 +811,8 @@ impl App {
             stroke(pm, &p, outl.a(0.45 * a), k);
         }
         // sliding pill behind the active tool
-        let (bw, bh) = (self.u(36.0), self.u(36.0));
+        let (bw, bh) = (lay[0].1.w, self.u(36.0));
+        let font = self.current_font();
         if let Some(p) = rrect(panel.x + self.pill_x + 2.0 * k, panel.y + self.u(6.0) + 2.0 * k, bw - 4.0 * k, bh - 4.0 * k, self.u(11.0)) {
             fill(pm, &p, acc.a(a));
         }
@@ -818,7 +848,13 @@ impl App {
                     let over = (1.0 - ((cx - pill_c).abs() / bw)).clamp(0.0, 1.0);
                     let c = mix(txt, on_acc, if matches!(it, Item::Tool(_)) { over } else { 0.0 }).a(a);
                     let filled = self.fill && matches!(it, Item::Tool(Tool::Rect | Tool::Ellipse));
-                    icon(pm, *it, cx, cy, 0.95 * k, c, filled);
+                    let s = 0.95 * k * (bw / self.u(30.0)).min(1.0);
+                    if let (Item::Font, Some(t)) = (it, self.text.as_mut()) {
+                        let size = 16.0 * s;
+                        let w = t.width_in(font, "Aa", size);
+                        t.draw_in(font, pm, "Aa", cx - w / 2.0, cy + size * 0.35, size, c);
+                    }
+                    icon(pm, *it, cx, cy, s, c, filled);
                 }
             }
         }
@@ -849,6 +885,8 @@ impl App {
                 Row::Colors => 38.0,
                 Row::Sizes => 34.0,
                 Row::Sep => 9.0,
+                // the whole list has to fit on short screens
+                Row::Font(_) => ((self.h as f32 / self.k - 28.0) / FONTS.len() as f32).min(28.0),
                 Row::Act(_) => 30.0,
             });
             v.push((*row, R { x: pos.0 + pad, y, w: w - 2.0 * pad, h }));
@@ -865,7 +903,7 @@ impl App {
         let slots = match row {
             Row::Colors => self.palette.len(),
             Row::Sizes => SIZES.len(),
-            Row::Act(_) => 1,
+            Row::Act(_) | Row::Font(_) => 1,
             Row::Sep => return None,
         };
         Some((i, (((p.0 - r.x) / (r.w / slots as f32)) as usize).min(slots - 1)))
@@ -883,7 +921,7 @@ impl App {
         let mut rows = vec![Row::Colors, Row::Sizes, Row::Sep];
         if let Some(s) = self.selected.and_then(|i| self.shapes.get(i)) {
             if matches!(s, Shape::Text { .. }) {
-                rows.extend([Row::Act(Act::EditText), Row::Act(Act::Style)]);
+                rows.extend([Act::EditText, Act::Font, Act::Style].map(Row::Act));
             }
             if s.fillable() {
                 rows.push(Row::Act(Act::Fill));
@@ -893,8 +931,10 @@ impl App {
             }
             rows.extend([Act::Duplicate, Act::Front, Act::Back, Act::Delete].map(Row::Act));
             rows.push(Row::Sep);
+        } else if matches!(self.tool, Tool::Text | Tool::Callout) {
+            rows.push(Row::Act(Act::Font));
         }
-        rows.extend([Act::Undo, Act::Redo, Act::SelectAll, Act::Clear].map(Row::Act));
+        rows.extend([Act::Image, Act::Undo, Act::Redo, Act::SelectAll, Act::Clear].map(Row::Act));
         rows.push(Row::Sep);
         rows.extend([Act::CopySave, Act::Copy, Act::Save, Act::Close].map(Row::Act));
         self.menu = Some(Menu { pos: p, press: p, rows });
@@ -910,11 +950,62 @@ impl App {
         self.update_cursor();
     }
 
+    /// The font list, each name in its own face. Text being typed stays open.
+    fn open_font_menu(&mut self, at: P) {
+        let rows = (0..FONTS.len() as u8).map(Row::Font).collect();
+        self.menu = Some(Menu { pos: at, press: self.mouse, rows });
+        self.menu_t = 0.0;
+        let (panel, _) = self.menu_layout(at);
+        let m = self.u(8.0);
+        let (sw, sh) = (self.w as f32, self.h as f32);
+        if let Some(menu) = &mut self.menu {
+            menu.pos = (at.0.clamp(m, (sw - panel.w - m).max(m)), at.1.clamp(m, (sh - panel.h - m).max(m)));
+        }
+        self.menu_hot = self.menu_hit(self.mouse);
+        self.update_cursor();
+    }
+
+    /// Open the font list next to its toolbar button, above the bar when there is no room below.
+    fn open_font_menu_at_bar(&mut self) {
+        let (panel, lay) = self.bar_layout(self.bar_pos);
+        let x = lay.iter().find(|(it, _)| *it == Item::Font).map_or(panel.x, |(_, r)| r.x);
+        let (h, gap) = (self.u(28.0 * FONTS.len() as f32 + 12.0), self.u(8.0));
+        let below = panel.b() + gap;
+        self.open_font_menu((x, if below + h > self.h as f32 { panel.y - gap - h } else { below }));
+    }
+
+    /// Font of the text being typed or selected, else the one new text gets.
+    fn current_font(&self) -> u8 {
+        let selected = self.selected.and_then(|i| self.shapes.get(i));
+        match self.editing.as_ref().map(|e| &e.shape).or(selected) {
+            Some(Shape::Text { font, .. }) => *font,
+            _ => self.text_font,
+        }
+    }
+
+    fn set_font(&mut self, f: u8) {
+        let old = self.current_font();
+        self.text_font = f;
+        if let Some(Edit { shape: Shape::Text { font, .. }, .. }) = &mut self.editing {
+            *font = f;
+        } else if old != f && matches!(self.selected.and_then(|i| self.shapes.get(i)), Some(Shape::Text { .. })) {
+            self.mutate(|s| {
+                if let Shape::Text { font, .. } = s {
+                    *font = f;
+                }
+            });
+        }
+    }
+
     fn menu_activate(&mut self, (ri, slot): (usize, usize)) {
         let Some(row) = self.menu.as_ref().and_then(|m| m.rows.get(ri).copied()) else { return };
         match row {
             Row::Colors => self.set_color(slot),
             Row::Sizes => self.set_size(SIZES[slot]),
+            Row::Font(f) => {
+                self.menu = None;
+                self.set_font(f);
+            }
             Row::Act(a) => {
                 self.menu = None;
                 self.act(a);
@@ -928,6 +1019,8 @@ impl App {
         let target = self.selected.and_then(|i| self.shapes.get(i));
         let (label, key): (&str, &str) = match a {
             Act::EditText => ("Edit text", "Dbl-click"),
+            Act::Font => return (format!("Font: {}", FONTS[self.current_font() as usize].0), "Ctrl+F"),
+            Act::Image => ("Insert image…", "I"),
             Act::Style => {
                 let name = match target {
                     Some(Shape::Text { style, .. }) => style.next().name(),
@@ -979,6 +1072,7 @@ impl App {
         let hot = self.menu_hot;
         let (cur_color, thick) = (self.palette[self.color], self.thick);
         let danger = self.palette[0];
+        let font = self.current_font();
         for (i, (row, r)) in rows.iter().enumerate() {
             match row {
                 Row::Colors => {
@@ -1018,6 +1112,18 @@ impl App {
                         stroke(pm, &p, outl.a(0.55 * a), k);
                     }
                 }
+                Row::Font(f) => {
+                    let on = *f == font;
+                    if on || hot == Some((i, 0)) {
+                        if let Some(p) = rrect(r.x, r.y + k, r.w, r.h - 2.0 * k, 8.0 * k) {
+                            fill(pm, &p, if on { acc.a(0.25 * a) } else { hi.a(a) });
+                        }
+                    }
+                    if let Some(t) = self.text.as_mut() {
+                        let size = r.h * 0.54;
+                        t.draw_in(*f, pm, FONTS[*f as usize].0, r.x + 10.0 * k, r.y + r.h / 2.0 + size * 0.35, size, txt.a(a));
+                    }
+                }
                 Row::Act(act) => {
                     if hot == Some((i, 0)) {
                         if let Some(p) = rrect(r.x, r.y + k, r.w, r.h - 2.0 * k, 8.0 * k) {
@@ -1049,6 +1155,8 @@ impl App {
                     self.edit_existing(i);
                 }
             }
+            Act::Font => self.open_font_menu(self.mouse),
+            Act::Image => self.pick_image(),
             Act::Style => {
                 let mut picked = None;
                 self.mutate(|s| {
@@ -1269,6 +1377,73 @@ impl App {
         self.rebuild();
     }
 
+    // ── attached images ──────────────────────────────────────────────────
+
+    /// Choose image files. The overlay covers everything, so it steps aside for the dialog.
+    fn pick_image(&mut self) {
+        if self.fetching {
+            return;
+        }
+        self.commit_text();
+        self.menu = None;
+        self.fetch(Incoming::from_dialog);
+        self.hide();
+    }
+
+    fn paste_image(&mut self) {
+        if !self.fetching {
+            self.fetch(Incoming::from_clipboard);
+        }
+    }
+
+    /// Run `get` off the UI thread; `receive` takes the result.
+    fn fetch(&mut self, get: fn() -> Incoming) {
+        self.fetching = true;
+        let tx = self.incoming.clone();
+        std::thread::spawn(move || tx.send(get()));
+    }
+
+    pub(crate) fn receive(&mut self, got: Incoming) {
+        self.fetching = false;
+        if self.exit {
+            return;
+        }
+        if self.surf.is_none() {
+            self.open_surface();
+        }
+        if !got.pictures.is_empty() {
+            if !matches!(self.drag, Drag::None) {
+                self.release(BTN_LEFT, self.mouse);
+            }
+            self.set_tool(Tool::Select);
+            self.commit_text();
+            self.menu = None;
+        }
+        for img in got.pictures {
+            self.place_image(img);
+        }
+        if let Some(e) = got.error {
+            self.toast(&e);
+        }
+        self.redraw();
+    }
+
+    /// Centre a picture in the capture area, shrunk to fit but never enlarged.
+    fn place_image(&mut self, img: Picture) {
+        if self.sel.is_none() {
+            self.select_all();
+        }
+        let area = self.sel.unwrap_or(self.full());
+        let (w, h) = img.size();
+        let s = (area.w * 0.6 / w).min(area.h * 0.6 / h).min(1.0);
+        let (w, h) = (w * s, h * s);
+        let earlier = self.shapes.iter().filter(|s| matches!(s, Shape::Image { .. })).count();
+        let step = self.u(18.0) * (earlier % 6) as f32;
+        let a = (area.x + (area.w - w) / 2.0 + step, area.y + (area.h - h) / 2.0 + step);
+        self.push_shape(Shape::Image { a, b: (a.0 + w, a.1 + h), img });
+        self.selected = Some(self.shapes.len() - 1);
+    }
+
     // ── text editing ─────────────────────────────────────────────────────
 
     fn start_caret_timer(&mut self) {
@@ -1345,7 +1520,7 @@ impl App {
             Pass,
         }
         let mut after = After::Keep;
-        if let Shape::Text { s, style, .. } = &mut e.shape {
+        if let Shape::Text { s, style, font, .. } = &mut e.shape {
             let byte = |s: &str, ci: usize| s.char_indices().nth(ci).map_or(s.len(), |(b, _)| b);
             let chars: Vec<char> = s.chars().collect();
             let n = chars.len();
@@ -1398,7 +1573,14 @@ impl App {
                             let at = byte(s, e.caret);
                             s.insert_str(at, &clip);
                             e.caret += clip.chars().count();
+                        } else {
+                            after = After::Pass; // maybe an image
                         }
+                    }
+                    Some('f') => {
+                        *font = cycle_font(*font, shift);
+                        self.text_font = *font;
+                        self.toast(FONTS[*font as usize].0);
                     }
                     _ => after = After::Pass,
                 },
@@ -1553,7 +1735,7 @@ impl App {
             Shape::Pixel { b, .. } | Shape::Blur { b, .. } | Shape::Spotlight { b, .. } => *b = p,
             // callout: the tail stays where the drag began, the box follows the pointer
             Shape::Text { p: bp, .. } => *bp = p,
-            Shape::Counter { .. } => {}
+            Shape::Counter { .. } | Shape::Image { .. } => {}
         }
     }
 
@@ -1725,8 +1907,8 @@ impl App {
                     Some(i) => self.edit_existing(i),
                     None => {
                         let size = self.text_size();
-                        let style = self.text_style;
-                        self.new_edit(Shape::Text { p: (p.0, p.1 - size * 0.6), s: String::new(), c, size, style, tail: None });
+                        let (style, font) = (self.text_style, self.text_font);
+                        self.new_edit(Shape::Text { p: (p.0, p.1 - size * 0.6), s: String::new(), c, size, font, style, tail: None });
                     }
                 }
             }
@@ -1740,13 +1922,13 @@ impl App {
                 self.cur = Some(match t {
                     Tool::Pen => Shape::Pen { pts: vec![p], c, w, marker: false },
                     Tool::Marker => Shape::Pen { pts: vec![p], c, w: self.u(self.thick * 3.0 + 8.0), marker: true },
-                    Tool::Line => Shape::Line { a: p, b: p, c, w, kind: LineKind::Line },
-                    Tool::Arrow => Shape::Line { a: p, b: p, c, w, kind: LineKind::Arrow },
-                    Tool::Ruler => Shape::Line { a: p, b: p, c, w, kind: LineKind::Ruler },
+                    Tool::Line => Shape::Line { a: p, b: p, c, w, kind: LineKind::Line, bend: 0.0 },
+                    Tool::Arrow => Shape::Line { a: p, b: p, c, w, kind: LineKind::Arrow, bend: 0.0 },
+                    Tool::Ruler => Shape::Line { a: p, b: p, c, w, kind: LineKind::Ruler, bend: 0.0 },
                     Tool::Rect => Shape::Rect { a: p, b: p, c, w, fill },
                     Tool::Ellipse => Shape::Ellipse { a: p, b: p, c, w, fill },
                     Tool::Highlight => Shape::Highlight { a: p, b: p, c },
-                    Tool::Callout => Shape::Text { p, s: String::new(), c, size, style: TextStyle::Label, tail: Some(p) },
+                    Tool::Callout => Shape::Text { p, s: String::new(), c, size, font: self.text_font, style: TextStyle::Label, tail: Some(p) },
                     Tool::Blur => Shape::Blur { a: p, b: p, radius: self.u((self.thick * 1.5).max(3.0)) },
                     Tool::Spotlight => Shape::Spotlight { a: p, b: p },
                     _ => Shape::Pixel { a: p, b: p, block: self.u((self.thick * 2.5).max(5.0)) },
@@ -1842,6 +2024,8 @@ impl App {
     fn click_item(&mut self, it: Item) {
         match it {
             Item::Tool(t) => self.set_tool(t),
+            Item::Image => self.pick_image(),
+            Item::Font => self.open_font_menu_at_bar(),
             Item::Color(i) => self.set_color(i),
             Item::Undo => self.undo(),
             Item::Copy => self.finish(true, false),
@@ -1854,19 +2038,29 @@ impl App {
         }
     }
 
+    /// A held key: fine for typing and nudging, but must not attach images again and again.
+    pub(crate) fn key_repeat(&mut self, ev: KeyEvent) {
+        if self.editing.is_some() || !matches!(ev.keysym, Keysym::i | Keysym::I | Keysym::v | Keysym::V) {
+            self.key(ev);
+        }
+    }
+
     pub(crate) fn key(&mut self, ev: KeyEvent) {
+        if self.surf.is_none() {
+            return; // the file dialog is open
+        }
+        if self.menu.is_some() && ev.keysym == Keysym::Escape {
+            self.menu = None;
+            self.update_cursor();
+            self.redraw();
+            return;
+        }
         if self.editing.is_some() && self.edit_key(&ev) {
             self.redraw();
             return;
         }
         let ks = ev.keysym;
         let (ctrl, shift) = (self.mods.ctrl, self.mods.shift);
-        if self.menu.is_some() && ks == Keysym::Escape {
-            self.menu = None;
-            self.update_cursor();
-            self.redraw();
-            return;
-        }
         let ch = ks.key_char().map(|c| c.to_ascii_lowercase());
         if ctrl {
             match ch {
@@ -1877,6 +2071,12 @@ impl App {
                 Some('y') => self.redo(),
                 Some('a') => self.select_all(),
                 Some('d') => self.duplicate(),
+                Some('v') => self.paste_image(),
+                Some('f') => {
+                    let font = cycle_font(self.current_font(), shift);
+                    self.set_font(font);
+                    self.toast(FONTS[font as usize].0);
+                }
                 _ => {}
             }
             self.redraw();
@@ -1925,6 +2125,7 @@ impl App {
                         let k = self.k;
                         match c {
                             'f' => self.toggle_fill(),
+                            'i' => self.pick_image(),
                             '[' | '-' => {
                                 if !self.mutate(|s| s.resize_by(-1.0, k)) {
                                     self.thick = (self.thick - 1.0).max(1.0);
