@@ -4,9 +4,12 @@
 
 mod editor;
 mod gfx;
+mod kwin;
 mod picture;
 mod portal;
+mod setup;
 mod shapes;
+mod upload;
 
 use editor::{Drag, Edit, Menu, Theme, Tool, R};
 use shapes::{Shape, TextStyle};
@@ -340,6 +343,13 @@ fn die(msg: &str) -> ! {
 
 fn main() {
     let started = Instant::now();
+    if std::env::args().nth(1).is_some_and(|a| a == "setup") {
+        match setup::run(false) {
+            Ok(host) => println!("Connected to {}. Press Ctrl+U in flare to upload.", host.name()),
+            Err(e) => die(&e),
+        }
+        return;
+    }
     let full = std::env::args().any(|a| a == "full");
     let font_rx = (!full).then(|| {
         let (tx, rx) = channel();
@@ -476,7 +486,11 @@ fn main() {
     if !full {
         let (tx, rx) = channel();
         let name = out_name.clone();
-        std::thread::spawn(move || tx.send(niri_windows(&name)));
+        std::thread::spawn(move || {
+            let (mut placed, tiles) = niri_windows(&name);
+            placed.extend(kwin::windows(&name));
+            tx.send((placed, tiles))
+        });
         app.win_rx = Some(rx);
     }
 

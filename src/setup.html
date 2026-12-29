@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect an image host · flare</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #131217; --surface: #1c1b22; --raised: #27252f; --line: #3b3846;
+  --text: #eceaf2; --muted: #aba7b8; --accent: #c6b8f5; --on-accent: #251d42; --bad: #ff9d9d;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; min-height: 100vh; padding: 56px 20px; background: var(--bg); color: var(--text);
+  font: 16px/1.5 Inter, system-ui, sans-serif;
+}
+main { max-width: 760px; margin: auto; }
+h1 { margin: 0 0 8px; font-size: 30px; line-height: 1.2; font-weight: 650; letter-spacing: -.02em; text-wrap: balance; }
+p { margin: 0; }
+.lead { color: var(--muted); max-width: 58ch; }
+.setup {
+  display: grid; grid-template-columns: 230px 1fr; margin-top: 32px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 16px; overflow: hidden;
+}
+.hosts { margin: 0; padding: 12px; border: 0; border-right: 1px solid var(--line); display: grid; gap: 4px; align-content: start; min-width: 0; }
+.hosts label { display: block; padding: 10px 12px; border-radius: 10px; cursor: pointer; }
+.hosts label:hover { background: var(--raised); }
+.hosts input { position: absolute; opacity: 0; pointer-events: none; }
+.hosts label:has(:checked) { background: var(--accent); color: var(--on-accent); }
+.hosts label:has(:focus-visible) { outline: 2px solid var(--text); outline-offset: 2px; }
+.hosts b { display: block; font-weight: 600; }
+.hosts small { font-size: 13px; color: var(--muted); }
+.hosts :checked ~ small { color: inherit; }
+form { padding: 24px; display: grid; gap: 20px; min-width: 0; }
+section { display: grid; gap: 18px; }
+[hidden] { display: none !important; }
+ol { margin: 0; padding-left: 20px; display: grid; gap: 10px; }
+ol li::marker { color: var(--muted); }
+a { color: var(--accent); text-underline-offset: 3px; }
+.field { display: grid; gap: 6px; }
+.field label { font-weight: 550; }
+.hint { font-size: 14px; color: var(--muted); }
+input:not([type=radio]) {
+  width: 100%; min-height: 44px; padding: 9px 12px; font: inherit; color: var(--text);
+  background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+}
+input::placeholder { color: #8d889c; }
+input::file-selector-button {
+  font: inherit; font-size: 14px; margin-right: 12px; padding: 2px 10px; color: var(--text);
+  background: var(--raised); border: 1px solid var(--line); border-radius: 7px; cursor: pointer;
+}
+summary { cursor: pointer; color: var(--accent); }
+details[open] summary { margin-bottom: 12px; }
+button { min-height: 44px; padding: 0 18px; font: inherit; font-weight: 600; border-radius: 10px; border: 0; cursor: pointer; }
+.go { background: var(--accent); color: var(--on-accent); }
+.go:hover { background: #d6cbfa; }
+.go:disabled { opacity: .6; cursor: default; }
+.quiet { background: none; color: var(--muted); }
+.quiet:hover { color: var(--text); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.actions { display: flex; gap: 8px; }
+#error { color: var(--bad); overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  body { padding: 28px 16px; }
+  h1 { font-size: 25px; }
+  .setup { grid-template-columns: 1fr; }
+  .hosts { grid-template-columns: 1fr 1fr; border-right: 0; border-bottom: 1px solid var(--line); }
+  form { padding: 20px 16px; }
+}
+</style>
+</head>
+<body>
+<main>
+  <div id="intro">
+    <h1>Where should flare upload screenshots?</h1>
+    <p class="lead" id="lead">Connect a host once. After that, Ctrl+U in flare uploads and copies the link.</p>
+  </div>
+
+  <div class="setup" id="setup">
+    <fieldset class="hosts" aria-label="Image host">
+      <label><input type="radio" name="host" value="nest" checked><b>nest.rip</b><small>Your nest.rip account</small></label>
+      <label><input type="radio" name="host" value="catbox"><b>Catbox</b><small>No account needed</small></label>
+      <label><input type="radio" name="host" value="zipline"><b>Zipline</b><small>Your own server</small></label>
+      <label><input type="radio" name="host" value="file"><b>Another host</b><small>ShareX .sxcu file</small></label>
+    </fieldset>
+
+    <form id="form" novalidate>
+      <section data-host="nest">
+        <ol>
+          <li><a href="https://nest.rip/dash/integrations" target="_blank" rel="noreferrer">Log in to nest.rip</a>. It opens your Integrations page.</li>
+          <li>Under <b>Mac</b>, open <b>Screenshot Uploader</b> and copy the <b>API Key</b>. It works on Linux too; nest.rip just doesn't show it there.</li>
+          <li>Paste it here.</li>
+        </ol>
+        <div class="field">
+          <label for="key">API key</label>
+          <input id="key" name="key" type="password" autocomplete="off" spellcheck="false">
+        </div>
+      </section>
+
+      <section data-host="catbox" hidden>
+        <p>There is nothing to fill in. Anyone with a link can see the image, and you can't delete images uploaded without an account.</p>
+        <details>
+          <summary>I have a Catbox account</summary>
+          <div class="field">
+            <label for="userhash">Userhash</label>
+            <input id="userhash" name="userhash" type="password" autocomplete="off" spellcheck="false">
+            <span class="hint">Uploads then belong to your account.</span>
+          </div>
+        </details>
+      </section>
+
+      <section data-host="zipline" hidden>
+        <div class="field">
+          <label for="server">Server address</label>
+          <input id="server" name="server" type="url" inputmode="url" placeholder="https://zipline.example.com" autocomplete="url" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="username">Username</label>
+          <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="current-password">
+          <span class="hint">Sent only to your server. flare saves the upload token it gets back, not your password.</span>
+        </div>
+        <div class="field" id="codeField" hidden>
+          <label for="code">Two-factor code</label>
+          <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code">
+        </div>
+        <details>
+          <summary>Use a token instead</summary>
+          <div class="field">
+            <label for="token">Token</label>
+            <input id="token" name="token" type="password" autocomplete="off" spellcheck="false">
+            <span class="hint">In Zipline, open the avatar menu and choose Copy token.</span>
+          </div>
+        </details>
+      </section>
+
+      <section data-host="file" hidden>
+        <p>Many hosts offer a ShareX config to download, often in their account settings.</p>
+        <div class="field">
+          <label for="file">ShareX uploader file</label>
+          <input id="file" type="file" accept=".sxcu,.json">
+        </div>
+      </section>
+
+      <p id="error" role="alert" hidden></p>
+      <div class="actions">
+        <button class="go" id="go">Connect</button>
+        <button class="quiet" id="cancel" type="button">Cancel</button>
+      </div>
+    </form>
+  </div>
+</main>
+<script>
+const state = /*STATE*/null || {};
+const $ = id => document.getElementById(id);
+const names = { nest: "nest.rip", catbox: "Catbox", zipline: "Zipline", file: "your host" };
+const host = () => document.querySelector("[name=host]:checked").value;
+
+if (state.pending) $("lead").textContent = "Your screenshot is ready and uploads as soon as you connect a host. You only do this once.";
+else if (state.current) $("lead").textContent = `flare uploads to ${state.current} now. Connecting a host here replaces it.`;
+
+function fail(message) {
+  $("error").textContent = message;
+  $("error").hidden = !message;
+}
+
+function show() {
+  for (const s of document.querySelectorAll("section")) s.hidden = s.dataset.host !== host();
+  $("go").textContent = host() === "catbox" ? "Use Catbox" : "Connect";
+  fail("");
+}
+
+function finish(title, text) {
+  $("setup").remove();
+  $("intro").querySelector("h1").textContent = title;
+  $("lead").textContent = text;
+  document.title = title + " · flare";
+}
+
+async function send(action, data) {
+  let r;
+  try {
+    r = await fetch(action, { method: "POST", body: JSON.stringify(data) });
+  } catch {
+    throw new Error("flare is no longer waiting. Press Ctrl+U in flare or run “flare setup” to start again.");
+  }
+  return r.json();
+}
+
+for (const r of document.querySelectorAll("[name=host]")) r.addEventListener("change", show);
+
+$("form").addEventListener("submit", async e => {
+  e.preventDefault();
+  fail("");
+  const label = $("go").textContent;
+  $("go").disabled = true;
+  $("go").textContent = "Connecting…";
+  try {
+    const data = { host: host() };
+    for (const i of document.querySelectorAll(`[data-host=${data.host}] input[name]`)) data[i.name] = i.value;
+    if (data.host === "file" && $("file").files[0]) data.file = await $("file").files[0].text();
+    const r = await send("connect", data);
+    if (r.ok) {
+      return finish(`Connected to ${names[data.host]}`, state.pending
+        ? "Your screenshot is uploading. A notification tells you when the link is on your clipboard. You can close this tab."
+        : "Press Ctrl+U in flare to upload and copy the link. You can close this tab.");
+    }
+    if (r.needCode) {
+      $("codeField").hidden = false;
+      $("code").focus();
+      fail("Enter the code from your authenticator app.");
+    } else fail(r.error);
+  } catch (err) {
+    fail(err.message);
+  }
+  $("go").disabled = false;
+  $("go").textContent = label;
+});
+
+$("cancel").addEventListener("click", async () => {
+  try {
+    await send("cancel", {});
+    finish("Setup cancelled", state.pending
+      ? "Your screenshot was saved to Pictures/Screenshots instead. You can close this tab."
+      : "Nothing was changed. You can close this tab.");
+  } catch (err) {
+    fail(err.message);
+  }
+});
+show(); // the browser may have restored another choice
+</script>
+</body>
+</html>

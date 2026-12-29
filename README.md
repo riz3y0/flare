@@ -11,7 +11,7 @@ GPU context, no portal round-trip. One ~5.4 MB binary, fonts included.
 ## Features
 
 - Works on niri, Sway, Hyprland and other wlroots compositors, **GNOME** and **KDE Plasma**
-- Select by dragging, or click a window to snap to it (niri; floating windows on wlroots);
+- Select by dragging, or click a window to snap to it (niri and KDE Plasma 6);
   click empty space for the whole screen. Resize with handles, nudge with arrow keys.
 - Tools: pencil, marker, line, arrow, measure, rectangle, ellipse, highlight box, text,
   callout, numbered counters, pixelate, blur, spotlight
@@ -25,6 +25,7 @@ GPU context, no portal round-trip. One ~5.4 MB binary, fonts included.
 - Right-click menu with colours, sizes and every action; undo/redo for everything
 - Animated toolbar, smooth window-snap and selection transitions, size label
 - Copies PNG to the clipboard (`wl-copy`), saves to `~/Pictures/Screenshots`, notifies
+- Uploads and copies the link: nest.rip, Catbox, Zipline or any host with a ShareX file (`.sxcu`)
 
 ## Requirements
 
@@ -40,7 +41,8 @@ GNOME and KDE don't allow direct screen capture, so flare asks the screenshot po
 which is slower because the desktop encodes a PNG first. Both ship the portal by default.
 GNOME may ask once whether flare may take screenshots.
 
-Runtime: `libxkbcommon`, `wl-clipboard` (for copying), optionally `notify-send`.
+Runtime: `libxkbcommon`, `wl-clipboard` (for copying), optionally `notify-send` and
+`curl` (for uploading).
 
 ## Install
 
@@ -95,7 +97,8 @@ command `flare`.
 | **Space** | copy + save (whole screen if nothing is selected) |
 | Enter / double-click | copy + save |
 | Ctrl+C / Ctrl+S | copy only / save only |
-| right-click | menu: colours, sizes, shape actions, copy/save |
+| Ctrl+U | upload and copy the link (see [Uploading](#uploading)) |
+| right-click | menu: colours, sizes, shape actions, copy/save/upload |
 | V P M L A U | select & move, pencil, marker, line, arrow, measure |
 | R E H T C N | rectangle, ellipse, highlight box, text, callout, counter |
 | B G S | pixelate, blur, spotlight |
@@ -115,6 +118,35 @@ command `flare`.
 While typing: Shift+Enter new line, Tab text style, Ctrl+F font, Ctrl+V paste,
 Ctrl+Backspace delete word, Enter done, Esc cancel. With the Text tool, click existing
 text to edit it.
+
+## Uploading
+
+Press Ctrl+U or the toolbar's upload button. The first time, a page opens in your browser to
+connect a host, and the screenshot uploads as soon as you have:
+
+| Host | What you need |
+|---|---|
+| [nest.rip](https://nest.rip) | log in there and paste your API key |
+| [Catbox](https://catbox.moe) | nothing (or your userhash) |
+| [Zipline](https://zipline.diced.sh) v4 | your server's address, username and password |
+| any other | the ShareX file (`.sxcu`) your host offers |
+
+The link lands on the clipboard; if the upload fails, the screenshot is saved to
+`~/Pictures/Screenshots` instead. To switch hosts, run `flare setup`.
+
+The connection is stored in `~/.config/flare/uploader.sxcu`. It contains your key, so don't
+share it. No `.sxcu` from your host? Write one:
+
+```json
+{ "Version": "17.0.0", "RequestMethod": "POST",
+  "RequestURL": "https://example.com/upload",
+  "Headers": { "Authorization": "YOUR_KEY" },
+  "Body": "MultipartFormData", "FileFormName": "file",
+  "URL": "{json:data.link}" }
+```
+
+Supported: `MultipartFormData` and `Binary` bodies, and the `{json:…}`, `{response}`,
+`{filename}`, `{base64:…}` and `{random:…}` syntax (also as `$json:…$` in old files).
 
 ## Theme
 

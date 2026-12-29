@@ -3,6 +3,8 @@
 use crate::gfx::{self, circle, fill, poly, rrect, shadow, stroke, Rgba, Text, FONTS};
 use crate::shapes::{caret_pos, dist, LineKind, Shape, TextStyle, P};
 use crate::picture::{Incoming, Picture};
+use crate::setup;
+use crate::upload::{config_path, Uploader};
 use crate::App;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::seat::{
@@ -12,6 +14,7 @@ use smithay_client_toolkit::seat::{
 use std::{
     f32::consts::PI,
     io::Write,
+    path::PathBuf,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -125,6 +128,7 @@ enum Item {
     Undo,
     Copy,
     Save,
+    Upload,
     Close,
     Sep,
 }
@@ -161,6 +165,7 @@ enum Act {
     CopySave,
     Copy,
     Save,
+    Upload,
     Close,
 }
 
@@ -254,35 +259,68 @@ pub fn encode(img: &Pixmap, r: R) -> Vec<u8> {
     out
 }
 
+/// Save to ~/Pictures/Screenshots.
+fn save_png(png: &[u8]) -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Pictures/Screenshots");
+    let _ = std::fs::create_dir_all(&dir);
+    let stamp = chrono::Local::now().format("Screenshot from %Y-%m-%d %H-%M-%S").to_string();
+    // two shots in the same second must not overwrite each other
+    let mut p = dir.join(format!("{stamp}.png"));
+    for n in 2.. {
+        if !p.exists() {
+            break;
+        }
+        p = dir.join(format!("{stamp} ({n}).png"));
+    }
+    match std::fs::write(&p, png) {
+        Ok(()) => Some(p),
+        Err(e) => {
+            eprintln!("flare: save failed: {e}");
+            None
+        }
+    }
+}
+
+/// Put data on the clipboard via wl-copy.
+fn copy_data(mime: &str, data: &[u8]) -> bool {
+    let Ok(mut c) = Command::new("wl-copy").args(["-t", mime]).stdin(Stdio::piped()).spawn() else { return false };
+    let sent = c.stdin.take().is_some_and(|mut si| si.write_all(data).is_ok());
+    c.wait().is_ok_and(|s| s.success()) && sent
+}
+
+/// Upload, copy the link and notify. A failed upload saves the image instead, so it isn't lost.
+fn share(png: &[u8], host: &Uploader) {
+    let notify = |args: &[&str]| Command::new("notify-send").args(["-a", "flare"]).args(args).output().ok();
+    // the id lets the result replace this notification
+    let id = notify(&["-p", "Uploading screenshot…"])
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let name = chrono::Local::now().format("screenshot-%Y-%m-%d-%H-%M-%S.png").to_string();
+    let (title, body) = match host.upload(png, &name) {
+        Ok(url) => {
+            println!("{url}");
+            let copied = copy_data("text/plain", url.as_bytes());
+            (if copied { "Uploaded, link copied" } else { "Uploaded, but copying the link failed" }, url)
+        }
+        Err(e) => {
+            eprintln!("flare: upload failed: {e}");
+            let e = if e.starts_with("HTTP 401") { format!("{e}\nRun \"flare setup\" to connect again") } else { e };
+            (if save_png(png).is_some() { "Upload failed, screenshot saved instead" } else { "Upload failed" }, e)
+        }
+    };
+    let mut args = vec!["-t", "6000"];
+    if let Some(id) = &id {
+        args.extend(["-r", id]);
+    }
+    args.extend(["--", title, &body]);
+    notify(&args);
+}
+
 /// Save to ~/Pictures/Screenshots and/or copy via wl-copy, then notify.
 pub fn output(png: Vec<u8>, copy: bool, save: bool) {
-    let mut path = None;
-    if save {
-        let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Pictures/Screenshots");
-        let _ = std::fs::create_dir_all(&dir);
-        let stamp = chrono::Local::now().format("Screenshot from %Y-%m-%d %H-%M-%S").to_string();
-        // two shots in the same second must not overwrite each other
-        let mut p = dir.join(format!("{stamp}.png"));
-        for n in 2.. {
-            if !p.exists() {
-                break;
-            }
-            p = dir.join(format!("{stamp} ({n}).png"));
-        }
-        match std::fs::write(&p, &png) {
-            Ok(()) => path = Some(p),
-            Err(e) => eprintln!("flare: save failed: {e}"),
-        }
-    }
-    let mut copied = false;
-    if copy {
-        if let Ok(mut c) = Command::new("wl-copy").args(["-t", "image/png"]).stdin(Stdio::piped()).spawn() {
-            if let Some(mut si) = c.stdin.take() {
-                copied = si.write_all(&png).is_ok();
-            }
-            copied &= c.wait().is_ok_and(|s| s.success());
-        }
-    }
+    let path = if save { save_png(&png) } else { None };
+    let copied = copy && copy_data("image/png", &png);
     let title = match (copied, path.is_some()) {
         (true, true) => "Screenshot copied & saved",
         (true, false) => "Screenshot copied",
@@ -312,6 +350,7 @@ fn tip(it: Item) -> Option<String> {
         Item::Undo => "Undo   Ctrl+Z".into(),
         Item::Copy => "Copy   Ctrl+C".into(),
         Item::Save => "Save   Ctrl+S".into(),
+        Item::Upload => "Upload & copy link   Ctrl+U".into(),
         Item::Close => "Close   Esc".into(),
         _ => return None,
     })
@@ -472,6 +511,20 @@ fn icon(pm: &mut PixmapMut, it: Item, cx: f32, cy: f32, s: f32, c: Rgba, filled:
             st(pm, &[(-4.0, -1.0), (0.0, 3.0), (4.0, -1.0)], false);
             st(pm, &[(-7.0, 3.0), (-7.0, 7.0), (7.0, 7.0), (7.0, 3.0)], false);
         }
+        Item::Upload => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - 3.5 * s, cy + 5.0 * s);
+            pb.line_to(cx - 4.5 * s, cy + 5.0 * s);
+            pb.cubic_to(cx - 9.5 * s, cy + 5.0 * s, cx - 9.5 * s, cy - 2.0 * s, cx - 5.0 * s, cy - 2.0 * s);
+            pb.cubic_to(cx - 4.5 * s, cy - 8.5 * s, cx + 4.5 * s, cy - 8.5 * s, cx + 5.0 * s, cy - 2.0 * s);
+            pb.cubic_to(cx + 9.5 * s, cy - 2.0 * s, cx + 9.5 * s, cy + 5.0 * s, cx + 4.5 * s, cy + 5.0 * s);
+            pb.line_to(cx + 3.5 * s, cy + 5.0 * s);
+            if let Some(p) = pb.finish() {
+                stroke(pm, &p, c, lw);
+            }
+            st(pm, &[(0.0, 8.0), (0.0, 0.0)], false);
+            st(pm, &[(-2.8, 2.6), (0.0, -0.2), (2.8, 2.6)], false);
+        }
         Item::Close => {
             st(pm, &[(-5.0, -5.0), (5.0, 5.0)], false);
             st(pm, &[(5.0, -5.0), (-5.0, 5.0)], false);
@@ -500,7 +553,7 @@ impl App {
     fn toast(&mut self, s: &str) {
         self.toast = Some((s.into(), Instant::now()));
     }
-    /// Pick up results of the startup threads (font, niri windows).
+    /// Pick up results of the startup threads (font, windows).
     fn poll_bg(&mut self) {
         if let Some(rx) = &self.win_rx {
             if let Ok((placed, tiles)) = rx.try_recv() {
@@ -537,7 +590,7 @@ impl App {
         v.extend([Item::Image, Item::Font, Item::Sep]);
         v.extend((0..self.palette.len()).map(Item::Color));
         v.push(Item::Sep);
-        v.extend([Item::Undo, Item::Copy, Item::Save, Item::Close]);
+        v.extend([Item::Undo, Item::Copy, Item::Save, Item::Upload, Item::Close]);
         v
     }
     fn bar_layout(&self, o: P) -> (R, Vec<(Item, R)>) {
@@ -936,7 +989,7 @@ impl App {
         }
         rows.extend([Act::Image, Act::Undo, Act::Redo, Act::SelectAll, Act::Clear].map(Row::Act));
         rows.push(Row::Sep);
-        rows.extend([Act::CopySave, Act::Copy, Act::Save, Act::Close].map(Row::Act));
+        rows.extend([Act::CopySave, Act::Copy, Act::Save, Act::Upload, Act::Close].map(Row::Act));
         self.menu = Some(Menu { pos: p, press: p, rows });
         let (panel, _) = self.menu_layout(p);
         let m = self.u(8.0);
@@ -1047,6 +1100,7 @@ impl App {
             Act::CopySave => ("Copy & save", "Space"),
             Act::Copy => ("Copy", "Ctrl+C"),
             Act::Save => ("Save", "Ctrl+S"),
+            Act::Upload => ("Upload & copy link", "Ctrl+U"),
             Act::Close => ("Close", "Esc"),
         };
         (label.into(), key)
@@ -1200,6 +1254,7 @@ impl App {
             }
             Act::Copy => self.finish(true, false),
             Act::Save => self.finish(false, true),
+            Act::Upload => self.upload(),
             Act::Close => {
                 self.hide();
                 self.exit = true;
@@ -1635,6 +1690,33 @@ impl App {
     }
 
     fn finish(&mut self, copy: bool, save: bool) {
+        if let Some(png) = self.take_png() {
+            output(png, copy, save);
+            self.exit = true;
+        }
+    }
+
+    fn upload(&mut self) {
+        let path = config_path();
+        let host = match path.exists().then(|| Uploader::load_from(&path)).transpose() {
+            Ok(host) => host,
+            Err(e) => return self.toast(&e),
+        };
+        let Some(png) = self.take_png() else { return };
+        // the first upload starts with connecting a host
+        match host.map_or_else(|| setup::run(true), Ok) {
+            Ok(host) => share(&png, &host),
+            Err(e) => {
+                eprintln!("flare: {e}");
+                let title = if save_png(&png).is_some() { "Not uploaded, screenshot saved instead" } else { "Not uploaded" };
+                let _ = Command::new("notify-send").args(["-a", "flare", "-t", "6000", "--", title, &e]).status();
+            }
+        }
+        self.exit = true;
+    }
+
+    /// Close the overlay and encode the capture area; None (and still open) without one.
+    fn take_png(&mut self) -> Option<Vec<u8>> {
         self.commit_text();
         if let Some(s) = self.cur.take() {
             self.push_shape(s);
@@ -1644,15 +1726,14 @@ impl App {
         }
         let Some(s) = self.sel else {
             self.toast("Select an area first");
-            return;
+            return None;
         };
         let r = s.clamp(self.w as f32, self.h as f32);
         if r.w < 1.0 || r.h < 1.0 {
-            return;
+            return None;
         }
         self.hide();
-        output(encode(&self.art, r), copy, save);
-        self.exit = true;
+        Some(encode(&self.art, r))
     }
 
     fn edges_at(&self, s: R, p: P) -> u8 {
@@ -2030,6 +2111,7 @@ impl App {
             Item::Undo => self.undo(),
             Item::Copy => self.finish(true, false),
             Item::Save => self.finish(false, true),
+            Item::Upload => self.upload(),
             Item::Close => {
                 self.hide();
                 self.exit = true;
@@ -2066,6 +2148,7 @@ impl App {
             match ch {
                 Some('c') => self.finish(true, false),
                 Some('s') => self.finish(false, true),
+                Some('u') => self.upload(),
                 Some('z') if shift => self.redo(),
                 Some('z') => self.undo(),
                 Some('y') => self.redo(),
